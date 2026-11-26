@@ -8,6 +8,12 @@
 //! * refund — the witness lock is empty; the input `since` must be an absolute
 //!   timestamp not earlier than `expiry`; output 0 must pay the LSP.
 //!
+//! A cell with the batch flag set pays for several payments at once. Its
+//! `payment_hash` field then holds a commitment to the ordered list of their
+//! payment hashes, `hash(H_1 || ... || H_n)`, and the claim witness carries
+//! all n preimages in the same order. Nothing else differs: the cell is still
+//! claimed in full or not at all, and its args keep the same length.
+//!
 //! In both cases the guarded cell must be the only input of the transaction.
 //! The payout rules look at outputs, and an output can only be trusted to be
 //! *this* cell's payout if nothing else in the transaction could be asking
@@ -20,8 +26,9 @@
 //!
 //! | field              | bytes | meaning                                         |
 //! |--------------------|-------|-------------------------------------------------|
-//! | flags              | 1     | bit 0: 0 = ckb_hash, 1 = sha256; others zero    |
-//! | payment_hash       | 32    | hash of the preimage                            |
+//! | flags              | 1     | bit 0: 0 = ckb_hash, 1 = sha256; bit 1: batch;  |
+//! |                    |       | others zero                                     |
+//! | payment_hash       | 32    | hash of the preimage, or the batch commitment   |
 //! | receiver_lock_hash | 20    | first 20 bytes of the receiver lock script hash |
 //! | refund_lock_hash   | 20    | first 20 bytes of the LSP refund lock hash      |
 //! | expiry             | 8     | `since` value (absolute timestamp), LE          |
@@ -51,7 +58,9 @@ const UDT_AMOUNT_LEN: usize = 16;
 const FEE_CAP: u64 = 1_000_000;
 
 const FLAG_HASH_SHA256: u8 = 0b0000_0001;
-const FLAG_RESERVED_MASK: u8 = !FLAG_HASH_SHA256;
+/// The cell covers a batch of payments; see the module documentation.
+const FLAG_BATCH: u8 = 0b0000_0010;
+const FLAG_RESERVED_MASK: u8 = !(FLAG_HASH_SHA256 | FLAG_BATCH);
 
 /// Top byte of a `since` value that is an absolute, timestamp-based lock.
 const SINCE_FLAGS_MASK: u64 = 0xff00_0000_0000_0000;
@@ -69,6 +78,9 @@ const OWN_SCRIPT_LEN: usize = SCRIPT_ARGS_OFFSET + 4 + ARGS_LEN;
 
 // Molecule layout of `WitnessArgs` (a table with three optional fields).
 const WITNESS_HEADER_LEN: usize = 16;
+/// Where the bytes of the lock field start: after the header and the field's
+/// own 4-byte length.
+const WITNESS_LOCK_BYTES_OFFSET: usize = WITNESS_HEADER_LEN + 4;
 
 #[repr(i8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +133,7 @@ impl From<SysError> for Error {
 
 struct Args {
     sha256: bool,
+    batch: bool,
     payment_hash: [u8; 32],
     receiver_lock_hash: [u8; 20],
     refund_lock_hash: [u8; 20],
@@ -150,6 +163,7 @@ impl Args {
         let receiver_capacity = u64::from_le_bytes(u);
         Ok(Args {
             sha256: flags & FLAG_HASH_SHA256 != 0,
+            batch: flags & FLAG_BATCH != 0,
             payment_hash,
             receiver_lock_hash,
             refund_lock_hash,
@@ -192,9 +206,9 @@ fn run() -> Result<(), Error> {
     ensure_only_input()?;
     let guarded = load_guarded()?;
 
-    match load_witness_lock()? {
-        None => refund(&args, &guarded),
-        Some(preimage) => claim(&args, &guarded, &preimage),
+    match load_witness_lock_len()? {
+        0 => refund(&args, &guarded),
+        len => claim(&args, &guarded, len),
     }
 }
 
@@ -218,20 +232,21 @@ fn load_guarded() -> Result<Guarded, Error> {
     Ok(Guarded { capacity, udt })
 }
 
-/// Returns the witness lock of the guarded input: `None` selects the refund
-/// path, `Some(preimage)` the claim path.
-fn load_witness_lock() -> Result<Option<[u8; PREIMAGE_LEN]>, Error> {
-    // Header, then the lock field: a 4-byte length and the preimage. Anything
-    // after that (input_type, output_type) is not read.
-    let mut buf = [0u8; WITNESS_HEADER_LEN + 4 + PREIMAGE_LEN];
-    let loaded = match syscalls::load_witness(&mut buf, 0, 0, Source::GroupInput) {
-        Ok(len) => len,
-        Err(SysError::LengthNotEnough(_)) => buf.len(),
-        Err(SysError::IndexOutOfBound) => 0,
+/// Returns the length of the witness lock of the guarded input. Zero (the
+/// field absent or empty) selects the refund path, anything else the claim
+/// path. The lock bytes themselves start at `WITNESS_LOCK_BYTES_OFFSET`.
+fn load_witness_lock_len() -> Result<usize, Error> {
+    // Header, then the length prefix of the lock field. Anything after the
+    // lock (input_type, output_type) is not read.
+    let mut buf = [0u8; WITNESS_LOCK_BYTES_OFFSET];
+    let (loaded, total) = match syscalls::load_witness(&mut buf, 0, 0, Source::GroupInput) {
+        Ok(len) => (len, len),
+        Err(SysError::LengthNotEnough(total)) => (buf.len(), total),
+        Err(SysError::IndexOutOfBound) => (0, 0),
         Err(err) => return Err(err.into()),
     };
     if loaded == 0 {
-        return Ok(None);
+        return Ok(0);
     }
     if loaded < WITNESS_HEADER_LEN {
         return Err(Error::Encoding);
@@ -243,32 +258,68 @@ fn load_witness_lock() -> Result<Option<[u8; PREIMAGE_LEN]>, Error> {
     }
     match lock_end - lock_start {
         // `None`: the option is absent.
-        0 => Ok(None),
+        0 => Ok(0),
         // `Some(bytes)`: a 4-byte length followed by the bytes.
-        field_len if field_len >= 4 && loaded >= lock_start + 4 => {
+        field_len if field_len >= 4 && loaded >= WITNESS_LOCK_BYTES_OFFSET => {
             let bytes_len = read_u32(&buf, lock_start);
             if bytes_len != field_len - 4 {
                 return Err(Error::Encoding);
             }
-            match bytes_len {
-                0 => Ok(None),
-                PREIMAGE_LEN if loaded >= lock_start + 4 + PREIMAGE_LEN => {
-                    let mut preimage = [0u8; PREIMAGE_LEN];
-                    preimage.copy_from_slice(&buf[lock_start + 4..lock_start + 4 + PREIMAGE_LEN]);
-                    Ok(Some(preimage))
-                }
-                PREIMAGE_LEN => Err(Error::Encoding),
-                _ => Err(Error::WitnessLockLength),
+            if bytes_len == 0 {
+                return Ok(0);
             }
+            if bytes_len % PREIMAGE_LEN != 0 {
+                return Err(Error::WitnessLockLength);
+            }
+            // The witness must really hold as many bytes as the field claims.
+            if total < WITNESS_LOCK_BYTES_OFFSET + bytes_len {
+                return Err(Error::Encoding);
+            }
+            Ok(bytes_len)
         }
         _ => Err(Error::Encoding),
     }
 }
 
-fn claim(args: &Args, guarded: &Guarded, preimage: &[u8; PREIMAGE_LEN]) -> Result<(), Error> {
-    if hash_preimage(args.sha256, preimage) != args.payment_hash {
+/// Reads the `index`-th 32-byte preimage of the witness lock. The caller has
+/// checked that the witness is long enough.
+fn load_preimage(index: usize) -> Result<[u8; PREIMAGE_LEN], Error> {
+    let mut preimage = [0u8; PREIMAGE_LEN];
+    let offset = WITNESS_LOCK_BYTES_OFFSET + index * PREIMAGE_LEN;
+    match syscalls::load_witness(&mut preimage, offset, 0, Source::GroupInput) {
+        Ok(len) if len == PREIMAGE_LEN => Ok(preimage),
+        Err(SysError::LengthNotEnough(_)) => Ok(preimage),
+        Ok(_) => Err(Error::Encoding),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Checks the preimages in a witness lock of `lock_len` bytes against the
+/// args. A single cell takes exactly one preimage, whose hash is
+/// `payment_hash`. A batch cell takes one or more, and `payment_hash` is the
+/// hash of their hashes concatenated in order.
+fn check_preimages(args: &Args, lock_len: usize) -> Result<(), Error> {
+    if !args.batch {
+        if lock_len != PREIMAGE_LEN {
+            return Err(Error::WitnessLockLength);
+        }
+        if hash_bytes(args.sha256, &load_preimage(0)?) != args.payment_hash {
+            return Err(Error::PreimageMismatch);
+        }
+        return Ok(());
+    }
+    let mut commitment = Hasher::new(args.sha256);
+    for index in 0..lock_len / PREIMAGE_LEN {
+        commitment.update(&hash_bytes(args.sha256, &load_preimage(index)?));
+    }
+    if commitment.finalize() != args.payment_hash {
         return Err(Error::PreimageMismatch);
     }
+    Ok(())
+}
+
+fn claim(args: &Args, guarded: &Guarded, lock_len: usize) -> Result<(), Error> {
+    check_preimages(args, lock_len)?;
 
     let change = guarded
         .capacity
@@ -465,16 +516,43 @@ fn read_u32(buf: &[u8], offset: usize) -> usize {
     u32::from_le_bytes(raw) as usize
 }
 
-fn hash_preimage(sha256: bool, preimage: &[u8; PREIMAGE_LEN]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    if sha256 {
-        out.copy_from_slice(&Sha256::digest(preimage));
-    } else {
-        let mut hasher = Blake2bBuilder::new(32)
-            .personal(b"ckb-default-hash")
-            .build();
-        hasher.update(preimage);
-        hasher.finalize(&mut out);
+enum Hasher {
+    Sha256(Sha256),
+    Blake2b(blake2b_ref::Blake2b),
+}
+
+impl Hasher {
+    fn new(sha256: bool) -> Self {
+        if sha256 {
+            Hasher::Sha256(Sha256::new())
+        } else {
+            Hasher::Blake2b(
+                Blake2bBuilder::new(32)
+                    .personal(b"ckb-default-hash")
+                    .build(),
+            )
+        }
     }
-    out
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Hasher::Sha256(hasher) => hasher.update(data),
+            Hasher::Blake2b(hasher) => hasher.update(data),
+        }
+    }
+
+    fn finalize(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        match self {
+            Hasher::Sha256(hasher) => out.copy_from_slice(&hasher.finalize()),
+            Hasher::Blake2b(hasher) => hasher.finalize(&mut out),
+        }
+        out
+    }
+}
+
+fn hash_bytes(sha256: bool, data: &[u8]) -> [u8; 32] {
+    let mut hasher = Hasher::new(sha256);
+    hasher.update(data);
+    hasher.finalize()
 }

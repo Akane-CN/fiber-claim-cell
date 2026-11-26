@@ -29,6 +29,7 @@ const SINCE_RELATIVE_TIMESTAMP: u64 = 0xc000_0000_0000_0000;
 const EXPIRY_SECONDS: u64 = 1_800_000_000;
 
 // Error codes, mirroring contracts/async-claim-lock/src/main.rs.
+const ERR_ENCODING: i8 = 4;
 const ERR_ARGS_LENGTH: i8 = 10;
 const ERR_RESERVED_FLAGS: i8 = 11;
 const ERR_EXTRA_INPUTS: i8 = 12;
@@ -640,7 +641,7 @@ fn rejects_malformed_args() {
     let tx = claim_tx(cell, &PREIMAGE, vec![output(&env.receiver_lock, 161 * CKB)]);
     assert_script_error(env.verify(tx), ERR_ARGS_LENGTH);
 
-    let reserved = env.args(0b10, ckb_hash(&PREIMAGE), EXPIRY, 100 * CKB);
+    let reserved = env.args(0b100, ckb_hash(&PREIMAGE), EXPIRY, 100 * CKB);
     let cell = env.claim_cell(reserved, 161 * CKB, None);
     let tx = claim_tx(cell, &PREIMAGE, vec![output(&env.receiver_lock, 161 * CKB)]);
     assert_script_error(env.verify(tx), ERR_RESERVED_FLAGS);
@@ -856,4 +857,304 @@ fn udt_refund_returns_tokens_to_lsp() {
         vec![udt_output(&env.refund_lock, 211 * CKB - 1000, &udt, UDT_AMOUNT - 1)],
     );
     assert_script_error(env.verify(tokens_short), ERR_UDT_AMOUNT_TOO_LOW);
+}
+
+// --------------------------------------------------------------------- batch
+
+const FLAG_SHA256: u8 = 0b01;
+const FLAG_BATCH: u8 = 0b10;
+
+fn preimages(count: usize) -> Vec<[u8; 32]> {
+    (0..count).map(|i| ckb_hash(&[i as u8, 0xb7])).collect()
+}
+
+/// The batch commitment: the hash of the payment hashes concatenated in order.
+fn commitment(hash: fn(&[u8]) -> [u8; 32], preimages: &[[u8; 32]]) -> [u8; 32] {
+    let hashes: Vec<u8> = preimages.iter().flat_map(|p| hash(p)).collect();
+    hash(&hashes)
+}
+
+#[test]
+fn batch_claim_pays_the_sum_with_all_preimages() {
+    for (flags, hash) in [
+        (FLAG_BATCH, ckb_hash as fn(&[u8]) -> [u8; 32]),
+        (FLAG_BATCH | FLAG_SHA256, sha256),
+    ] {
+        for count in [1usize, 2, 3, 50] {
+            let mut env = Env::new();
+            let batch = preimages(count);
+            let args = env.args(flags, commitment(hash, &batch), EXPIRY, 100 * CKB);
+            let cell = env.claim_cell(args, 161 * CKB, None);
+            let tx = claim_tx(
+                cell,
+                &batch.concat(),
+                vec![
+                    output(&env.receiver_lock, 100 * CKB),
+                    output(&env.refund_lock, 61 * CKB - FEE_CAP),
+                ],
+            );
+            env.verify(tx).expect("batch claim should pass");
+        }
+    }
+}
+
+#[test]
+fn batch_claim_rejects_a_missing_preimage() {
+    let batch = preimages(3);
+    // Each strict subset, including the empty-but-one cases.
+    for subset in [&batch[..2], &batch[1..], &batch[..1]] {
+        let mut env = Env::new();
+        let args = env.args(FLAG_BATCH, commitment(ckb_hash, &batch), EXPIRY, 100 * CKB);
+        let cell = env.claim_cell(args, 100 * CKB, None);
+        let tx = claim_tx(
+            cell,
+            &subset.concat(),
+            vec![output(&env.receiver_lock, 100 * CKB)],
+        );
+        assert_script_error(env.verify(tx), ERR_PREIMAGE_MISMATCH);
+    }
+}
+
+#[test]
+fn batch_claim_rejects_wrong_extra_or_reordered_preimages() {
+    let batch = preimages(3);
+    let mut wrong = batch.clone();
+    wrong[1][0] ^= 1;
+    let mut extra = batch.clone();
+    extra.push([1u8; 32]);
+    let reordered = vec![batch[1], batch[0], batch[2]];
+    // Supplying the payment hashes themselves instead of their preimages.
+    let hashes: Vec<[u8; 32]> = batch.iter().map(|p| ckb_hash(p)).collect();
+    for attempt in [wrong, extra, reordered, hashes] {
+        let mut env = Env::new();
+        let args = env.args(FLAG_BATCH, commitment(ckb_hash, &batch), EXPIRY, 100 * CKB);
+        let cell = env.claim_cell(args, 100 * CKB, None);
+        let tx = claim_tx(
+            cell,
+            &attempt.concat(),
+            vec![output(&env.receiver_lock, 100 * CKB)],
+        );
+        assert_script_error(env.verify(tx), ERR_PREIMAGE_MISMATCH);
+    }
+}
+
+#[test]
+fn batch_claim_rejects_the_other_hash_algorithm() {
+    let batch = preimages(2);
+    let mut env = Env::new();
+    let args = env.args(
+        FLAG_BATCH | FLAG_SHA256,
+        commitment(ckb_hash, &batch),
+        EXPIRY,
+        100 * CKB,
+    );
+    let cell = env.claim_cell(args, 100 * CKB, None);
+    let tx = claim_tx(
+        cell,
+        &batch.concat(),
+        vec![output(&env.receiver_lock, 100 * CKB)],
+    );
+    assert_script_error(env.verify(tx), ERR_PREIMAGE_MISMATCH);
+}
+
+#[test]
+fn batch_claim_rejects_lock_length_not_a_multiple_of_32() {
+    let batch = preimages(2);
+    for len in [1usize, 31, 33, 63, 65] {
+        let mut env = Env::new();
+        let args = env.args(FLAG_BATCH, commitment(ckb_hash, &batch), EXPIRY, 100 * CKB);
+        let cell = env.claim_cell(args, 100 * CKB, None);
+        let mut lock = batch.concat();
+        lock.resize(len, 0);
+        let tx = claim_tx(cell, &lock, vec![output(&env.receiver_lock, 100 * CKB)]);
+        assert_script_error(env.verify(tx), ERR_WITNESS_LOCK_LENGTH);
+    }
+}
+
+#[test]
+fn batch_claim_rejects_a_witness_shorter_than_its_lock_field_claims() {
+    let batch = preimages(3);
+    let mut env = Env::new();
+    let args = env.args(FLAG_BATCH, commitment(ckb_hash, &batch), EXPIRY, 100 * CKB);
+    let cell = env.claim_cell(args, 100 * CKB, None);
+    let mut witness = witness_with_lock(&batch.concat()).to_vec();
+    // Cut the last preimage short without touching the length fields.
+    witness.truncate(witness.len() - 8 - 1);
+    let tx = build_tx(
+        vec![(cell, 0)],
+        vec![witness.into()],
+        vec![output(&env.receiver_lock, 100 * CKB)],
+    );
+    assert_script_error(env.verify(tx), ERR_ENCODING);
+}
+
+#[test]
+fn single_cell_cannot_be_claimed_as_a_batch_and_the_reverse() {
+    let batch = preimages(2);
+
+    // A single cell given two preimages.
+    let mut env = Env::new();
+    let args = env.args(0, ckb_hash(&batch[0]), EXPIRY, 100 * CKB);
+    let cell = env.claim_cell(args, 100 * CKB, None);
+    let tx = claim_tx(
+        cell,
+        &batch.concat(),
+        vec![output(&env.receiver_lock, 100 * CKB)],
+    );
+    assert_script_error(env.verify(tx), ERR_WITNESS_LOCK_LENGTH);
+
+    // A single cell whose payment hash happens to be a batch commitment is
+    // not opened by the batch's preimages.
+    let mut env = Env::new();
+    let args = env.args(0, commitment(ckb_hash, &batch), EXPIRY, 100 * CKB);
+    let cell = env.claim_cell(args, 100 * CKB, None);
+    let tx = claim_tx(
+        cell,
+        &batch.concat(),
+        vec![output(&env.receiver_lock, 100 * CKB)],
+    );
+    assert_script_error(env.verify(tx), ERR_WITNESS_LOCK_LENGTH);
+
+    // A batch cell of one payment is not opened by treating the commitment as
+    // a plain payment hash: the 32-byte input to the commitment is the
+    // payment hash, which is public, but the script hashes the witness twice.
+    let mut env = Env::new();
+    let one = &batch[..1];
+    let args = env.args(FLAG_BATCH, commitment(ckb_hash, one), EXPIRY, 100 * CKB);
+    let cell = env.claim_cell(args, 100 * CKB, None);
+    let tx = claim_tx(
+        cell,
+        &ckb_hash(&batch[0]),
+        vec![output(&env.receiver_lock, 100 * CKB)],
+    );
+    assert_script_error(env.verify(tx), ERR_PREIMAGE_MISMATCH);
+}
+
+#[test]
+fn batch_claim_keeps_the_payout_rules() {
+    let batch = preimages(3);
+    let lock = batch.concat();
+    let new_cell = |env: &mut Env| {
+        let args = env.args(FLAG_BATCH, commitment(ckb_hash, &batch), EXPIRY, 100 * CKB);
+        env.claim_cell(args, 161 * CKB, None)
+    };
+
+    let mut env = Env::new();
+    let cell = new_cell(&mut env);
+    let tx = claim_tx(
+        cell,
+        &lock,
+        vec![
+            output(&env.stranger_lock, 100 * CKB),
+            output(&env.refund_lock, 61 * CKB),
+        ],
+    );
+    assert_script_error(env.verify(tx), ERR_RECEIVER_LOCK_MISMATCH);
+
+    let mut env = Env::new();
+    let cell = new_cell(&mut env);
+    let tx = claim_tx(
+        cell,
+        &lock,
+        vec![
+            output(&env.receiver_lock, 100 * CKB - 1),
+            output(&env.refund_lock, 61 * CKB),
+        ],
+    );
+    assert_script_error(env.verify(tx), ERR_RECEIVER_CAPACITY_TOO_LOW);
+
+    let mut env = Env::new();
+    let cell = new_cell(&mut env);
+    let tx = claim_tx(cell, &lock, vec![output(&env.receiver_lock, 161 * CKB)]);
+    assert_script_error(env.verify(tx), ERR_CHANGE_OUTPUT_MISSING);
+
+    // Two batch cells cannot share one transaction either.
+    let mut env = Env::new();
+    let cell_a = new_cell(&mut env);
+    let cell_b = new_cell(&mut env);
+    let tx = build_tx(
+        vec![(cell_a, 0), (cell_b, 0)],
+        vec![witness_with_lock(&lock), witness_with_lock(&lock)],
+        vec![
+            output(&env.receiver_lock, 100 * CKB),
+            output(&env.refund_lock, 61 * CKB),
+        ],
+    );
+    assert_script_error(env.verify(tx), ERR_EXTRA_INPUTS);
+}
+
+#[test]
+fn batch_refund_after_expiry_pays_lsp() {
+    let batch = preimages(3);
+    let mut env = Env::new();
+    let args = env.args(FLAG_BATCH, commitment(ckb_hash, &batch), EXPIRY, 100 * CKB);
+    let cell = env.claim_cell(args.clone(), 161 * CKB, None);
+    let tx = refund_tx(
+        cell,
+        EXPIRY,
+        vec![output(&env.refund_lock, 161 * CKB - FEE_CAP)],
+    );
+    env.verify(tx).expect("batch refund should pass");
+
+    let cell = env.claim_cell(args, 161 * CKB, None);
+    let tx = refund_tx(
+        cell,
+        EXPIRY - 1,
+        vec![output(&env.refund_lock, 161 * CKB - FEE_CAP)],
+    );
+    assert_script_error(env.verify(tx), ERR_SINCE_BEFORE_EXPIRY);
+}
+
+#[test]
+fn batch_udt_claim_pays_the_total_amount() {
+    let batch = preimages(4);
+    let mut env = Env::new();
+    let udt = env.udt_type.clone();
+    let args = env.args(FLAG_BATCH, commitment(ckb_hash, &batch), EXPIRY, 142 * CKB);
+    let cell = env.claim_cell(args.clone(), 211 * CKB, Some((udt.clone(), 1_000)));
+    let tx = claim_tx(
+        cell,
+        &batch.concat(),
+        vec![
+            udt_output(&env.receiver_lock, 142 * CKB, &udt, 1_000),
+            output(&env.refund_lock, 69 * CKB - FEE_CAP),
+        ],
+    );
+    env.verify(tx).expect("batch UDT claim should pass");
+
+    let cell = env.claim_cell(args, 211 * CKB, Some((udt.clone(), 1_000)));
+    let tx = claim_tx(
+        cell,
+        &batch.concat(),
+        vec![
+            udt_output(&env.receiver_lock, 142 * CKB, &udt, 999),
+            output(&env.refund_lock, 69 * CKB - FEE_CAP),
+        ],
+    );
+    assert_script_error(env.verify(tx), ERR_UDT_AMOUNT_TOO_LOW);
+}
+
+/// Cycles and witness bytes of a claim, for the batch sizes worth quoting.
+#[test]
+fn batch_claim_cost() {
+    let mut env = Env::new();
+    let args = env.args(0, ckb_hash(&PREIMAGE), EXPIRY, 100 * CKB);
+    let cell = env.claim_cell(args, 100 * CKB, None);
+    let tx = claim_tx(cell, &PREIMAGE, vec![output(&env.receiver_lock, 100 * CKB)]);
+    let single = env.verify(tx).expect("single claim should pass");
+    println!("single: {single} cycles");
+    for count in [2usize, 10, 50, 200] {
+        let batch = preimages(count);
+        let args = env.args(FLAG_BATCH, commitment(ckb_hash, &batch), EXPIRY, 100 * CKB);
+        let cell = env.claim_cell(args, 100 * CKB, None);
+        let tx = claim_tx(
+            cell,
+            &batch.concat(),
+            vec![output(&env.receiver_lock, 100 * CKB)],
+        );
+        let size = env.context.complete_tx(tx.clone()).data().as_slice().len();
+        let cycles = env.verify(tx).expect("batch claim should pass");
+        println!("batch of {count}: {cycles} cycles, {size} bytes");
+        assert!(cycles < MAX_CYCLES);
+    }
 }
