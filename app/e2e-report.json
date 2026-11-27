@@ -1,20 +1,29 @@
 {
   "network": "ckb-testnet",
-  "finishedAt": "2026-11-17T11:53:08.268Z",
+  "finishedAt": "2026-11-27T10:31:27.479Z",
   "claimLock": {
-    "txHash": "0xb367c3c1a9b840df3c4ea5838ec2190a1a6a16f61da9961912c38d5dd520e186",
+    "txHash": "0xc9dbad5d38fc36eccbe6768a98f939aadeafca36d8169de0d68eac886b5ffa64",
     "index": 0,
-    "codeHash": "0x8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623",
-    "size": 16896
+    "codeHash": "0xe179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b",
+    "size": 17920
   },
-  "claimTransaction": "https://testnet.explorer.nervos.org/transaction/0x4d2cb410b9db009db8dfdd8a71f4a79cd18e9f39c4969ea8fae850c9b173bd94",
+  "claimTransaction": "https://testnet.explorer.nervos.org/transaction/0x8954da81da4f1b3123e49a3c9142ed120956dc1bc97ef1095a654115c0722f22",
   "whatTheReceiverSaw": [
     "Arrived",
     "Confirming",
     "Claimed",
     "Received"
   ],
-  "passed": 11,
+  "batchClaimTransaction": "https://testnet.explorer.nervos.org/transaction/0x36e2585710719fcda8676618a03a6c08f174010b5f7e621656a7fccc5352488d",
+  "whatTheBatchingReceiverSaw": [
+    "Arrived/Arrived/",
+    "Arrived/Arrived/Arrived",
+    "Arrived/Confirming/Confirming",
+    "Confirming/Confirming/Confirming",
+    "Claimed/Claimed/Claimed",
+    "Received/Received/Received"
+  ],
+  "passed": 15,
   "failed": 0,
   "checks": [
     {
@@ -25,7 +34,7 @@
     {
       "name": "receive page set itself up from one signature",
       "ok": true,
-      "detail": "http://127.0.0.1:18400/?lsp=http%3A%2F%2F127.0.0.1%3A18300&rpc=http%3A%2F%2F127.0.0.1%3A18114%2F&to=078bfafbd0d5f9244377412be7ba6b10"
+      "detail": "http://127.0.0.1:18400/?lsp=http%3A%2F%2F127.0.0.1%3A18300&rpc=http%3A%2F%2F127.0.0.1%3A18114%2F&to=cd8272001dbcb2f691002c17d7950975"
     },
     {
       "name": "pay page produced a Fiber invoice",
@@ -45,7 +54,7 @@
     {
       "name": "claim is a public L1 transaction",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0x4d2cb410b9db009db8dfdd8a71f4a79cd18e9f39c4969ea8fae850c9b173bd94"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x8954da81da4f1b3123e49a3c9142ed120956dc1bc97ef1095a654115c0722f22"
     },
     {
       "name": "payer's payment succeeded",
@@ -55,17 +64,37 @@
     {
       "name": "payer holds the preimage for this payment",
       "ok": true,
-      "detail": "preimage 0x344510cd4775cd4be49a35bb7ae7e03a87c16eee14413fd11ce083e6b5c9ca18"
+      "detail": "preimage 0xbc8370de0f773d895b1f440058389e00f73a7dae0efe27b5f3219e4d989aa14b"
     },
     {
       "name": "a second device recovers the same pay link",
       "ok": true,
-      "detail": "http://127.0.0.1:18400/?lsp=http%3A%2F%2F127.0.0.1%3A18300&rpc=http%3A%2F%2F127.0.0.1%3A18114%2F&to=078bfafbd0d5f9244377412be7ba6b10"
+      "detail": "http://127.0.0.1:18400/?lsp=http%3A%2F%2F127.0.0.1%3A18300&rpc=http%3A%2F%2F127.0.0.1%3A18114%2F&to=cd8272001dbcb2f691002c17d7950975"
     },
     {
       "name": "a second device shows the received payment",
       "ok": true,
       "detail": "history restored from the wallet alone"
+    },
+    {
+      "name": "batching page: two small payments wait to be collected together",
+      "ok": true,
+      "detail": "page shows Arrived, Arrived; no claim cell; \"Collect now\" offered"
+    },
+    {
+      "name": "batching page: the third payment was collected with the first two, in one cell and one claim",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x36e2585710719fcda8676618a03a6c08f174010b5f7e621656a7fccc5352488d"
+    },
+    {
+      "name": "batching page: three 30 CKB payments are in the receiver's address as one cell",
+      "ok": true,
+      "detail": "88.91 CKB"
+    },
+    {
+      "name": "batching page: all three of the payer's payments succeeded",
+      "ok": true,
+      "detail": "status Success, Success, Success"
     },
     {
       "name": "no script errors on the page",

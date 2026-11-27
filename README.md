@@ -27,6 +27,22 @@ What exists so far: a draft of RFC 0001, its L1 lock script implemented and veri
 | `app/` | Receive web app: receive with an existing wallet, with no change to the wallet |
 | `lsp/` | Reference implementation of the LSP-side module, the receiver's verification logic, and the Fiber end-to-end tests |
 
+## Batch claim cells (this branch)
+
+This branch adds batch claim cells, proposed in [issue 1](https://github.com/Akane-CN/fiber-claim-cell/issues/1): the LSP pays several held payments of one receiver with one claim cell, and the receiver claims them with one transaction. RFC 0001 does not describe this yet.
+
+A receiver opts in at registration. The cell stores `hash(H_1 ‖ … ‖ H_n)` in place of a payment hash, so it is no larger than a cell for one payment, and the claim reveals every preimage in order. The lock deployed for this branch is a new binary with a new code hash; the table under "Testnet verification" is that deployment.
+
+The three testnet runs below were repeated on this branch with batch scenarios added:
+
+| Run | Result | Batch scenarios |
+| --- | --- | --- |
+| Lock script on chain (`e2e/testnet-report.json`) | 58 of 58 checks | Batches of 3, 2 (sha256), 4 (xUDT) and 50; refund of a batch cell |
+| Three Fiber nodes (`lsp/e2e-testnet-report.json`) | 56 of 56 checks | Three 30 CKB payments in one cell and one claim; a batch cell nobody claims; the LSP crashing while it sends a batch cell |
+| Receive page in a browser (`app/e2e-report.json`) | 15 of 15 checks | Three 30 CKB payments collected by the page in one claim |
+
+Not covered: xUDT payments through the LSP module (it handles CKB only), the flush triggers that depend on the clock (tested with a stand-in node only), and the 6-hour watchtower run, which was not repeated.
+
 ## Build and test
 
 Rust and the `riscv64imac-unknown-none-elf` target are required:
@@ -39,7 +55,7 @@ rustup target add riscv64imac-unknown-none-elf
 make test
 ```
 
-`make test` builds the contract to `build/release/async-claim-lock` and then runs the 33 script-level tests. The toolchain version is pinned in `contracts/async-claim-lock/rust-toolchain.toml`, and the build is reproducible.
+`make test` builds the contract to `build/release/async-claim-lock` and then runs the 44 script-level tests. The toolchain version is pinned in `contracts/async-claim-lock/rust-toolchain.toml`, and the build is reproducible.
 
 ## Testnet verification
 
@@ -57,9 +73,9 @@ Current testnet deployment:
 
 | Field | Value |
 | --- | --- |
-| Deployment transaction | [`0xb367c3c1a9b840df3c4ea5838ec2190a1a6a16f61da9961912c38d5dd520e186`](https://testnet.explorer.nervos.org/transaction/0xb367c3c1a9b840df3c4ea5838ec2190a1a6a16f61da9961912c38d5dd520e186) |
+| Deployment transaction | [`0xc9dbad5d38fc36eccbe6768a98f939aadeafca36d8169de0d68eac886b5ffa64`](https://testnet.explorer.nervos.org/transaction/0xc9dbad5d38fc36eccbe6768a98f939aadeafca36d8169de0d68eac886b5ffa64) |
 | Output index | 0 |
-| code hash | `0x8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623` |
+| code hash | `0xe179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b` |
 | hash type | `data2` |
 
 ## Fiber end-to-end tests
