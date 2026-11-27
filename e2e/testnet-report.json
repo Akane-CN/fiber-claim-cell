@@ -1,17 +1,17 @@
 {
   "network": "ckb-testnet",
   "rpc": "https://testnet.ckb.dev/",
-  "finishedAt": "2026-11-17T11:33:48.243Z",
+  "finishedAt": "2026-11-27T08:25:25.738Z",
   "deployment": {
-    "txHash": "0xb367c3c1a9b840df3c4ea5838ec2190a1a6a16f61da9961912c38d5dd520e186",
+    "txHash": "0xc9dbad5d38fc36eccbe6768a98f939aadeafca36d8169de0d68eac886b5ffa64",
     "index": 0,
-    "codeHash": "0x8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623",
-    "size": 16896,
+    "codeHash": "0xe179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b",
+    "size": 17920,
     "hashType": "data2",
-    "explorer": "https://testnet.explorer.nervos.org/transaction/0xb367c3c1a9b840df3c4ea5838ec2190a1a6a16f61da9961912c38d5dd520e186"
+    "explorer": "https://testnet.explorer.nervos.org/transaction/0xc9dbad5d38fc36eccbe6768a98f939aadeafca36d8169de0d68eac886b5ffa64"
   },
-  "createClaimCellsTx": "https://testnet.explorer.nervos.org/transaction/0xcfbb3452796d7335a69ce6d8ab2f308ef2945264bac37a49630b301368446da8",
-  "passed": 25,
+  "createClaimCellsTx": "https://testnet.explorer.nervos.org/transaction/0x5cfee542f6f6512b747b7a9c6bc33d199daec73a82e557c2b36067fb173991c6",
+  "passed": 58,
   "failed": 0,
   "checks": [
     {
@@ -20,7 +20,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#20 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
     },
     {
       "scenario": "A: CKB claim (ckb_hash, change to LSP)",
@@ -28,7 +28,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 22 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#22 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 22 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#22 })"
     },
     {
       "scenario": "A: CKB claim (ckb_hash, change to LSP)",
@@ -36,7 +36,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 23 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#23 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 23 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#23 })"
     },
     {
       "scenario": "A: CKB claim (ckb_hash, change to LSP)",
@@ -44,7 +44,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 25 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#25 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 25 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#25 })"
     },
     {
       "scenario": "A: CKB claim (ckb_hash, change to LSP)",
@@ -60,7 +60,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 32 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#32 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 32 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#32 })"
     },
     {
       "scenario": "A: CKB claim (ckb_hash, change to LSP)",
@@ -68,7 +68,15 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 12 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#12 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 12 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#12 })"
+    },
+    {
+      "scenario": "A: CKB claim (ckb_hash, change to LSP)",
+      "name": "two preimages on a cell that is not a batch cell",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 13 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#13 })"
     },
     {
       "scenario": "A: CKB claim (ckb_hash, change to LSP)",
@@ -76,7 +84,7 @@
       "expect": "accepted",
       "outcome": "accepted",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0x26608148bbf3e1dd2351932e3b578c357916de0dbdb4b5070d1ace6b6377bf01"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x2467639766c8a3006dd9ccad2ed7caa496eedf686ebe3fdf937c7513ab50543e"
     },
     {
       "scenario": "A: CKB claim (ckb_hash, change to LSP)",
@@ -100,7 +108,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#20 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
     },
     {
       "scenario": "B: CKB claim (sha256, no change output)",
@@ -108,7 +116,7 @@
       "expect": "accepted",
       "outcome": "accepted",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0x384b218ba8ca91a2804fba97b4f824d7a2acbcf7122a8ee519fbe6f09e9fb8c0"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x44309817f73346051650648a993991cda80b7a01dbc386974d5a14c8daa91971"
     },
     {
       "scenario": "B: CKB claim (sha256, no change output)",
@@ -124,7 +132,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 22 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#22 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 22 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#22 })"
     },
     {
       "scenario": "D: xUDT claim (LSP fronts capacity)",
@@ -132,7 +140,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 40 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#40 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 40 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#40 })"
     },
     {
       "scenario": "D: xUDT claim (LSP fronts capacity)",
@@ -140,7 +148,7 @@
       "expect": "accepted",
       "outcome": "accepted",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0xd7532f56099398089765e57210d5c8dd8bc96ff1ea8fd7d2634cfab2e9e6259a"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0xabc84aa4c057326a3fed69df6a69d34a0b52017cce27e3c521c770e5e6e22092"
     },
     {
       "scenario": "D: xUDT claim (LSP fronts capacity)",
@@ -172,7 +180,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 34 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#34 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 34 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#34 })"
     },
     {
       "scenario": "C: refund after expiry",
@@ -180,7 +188,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 34 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#34 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 34 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#34 })"
     },
     {
       "scenario": "C: refund after expiry",
@@ -188,7 +196,7 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 35 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623.html#35 })"
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 35 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#35 })"
     },
     {
       "scenario": "C: refund after expiry",
@@ -196,7 +204,7 @@
       "expect": "accepted",
       "outcome": "accepted",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0x10392e1e7e9347cfbdba9e58a845828c44e53ac32134b9cd5f3655f8c643187b"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x8140b4889b2433af440df9ba888265dd32386194b61f144380e40a0d04907306"
     },
     {
       "scenario": "C: refund after expiry",
@@ -212,7 +220,263 @@
       "expect": "rejected",
       "outcome": "rejected",
       "ok": true,
-      "detail": "Client request error TransactionFailedToResolve: Resolve failed Unknown(OutPoint(0xcfbb3452796d7335a69ce6d8ab2f308ef2945264bac37a49630b301368446da802000000))"
+      "detail": "Client request error TransactionFailedToResolve: Resolve failed Unknown(OutPoint(0x5cfee542f6f6512b747b7a9c6bc33d199daec73a82e557c2b36067fb173991c602000000))"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "one preimage missing",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "only the first preimage",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "preimages in another order",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "one preimage wrong",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "one preimage too many",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "the payment hashes in place of their preimages",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "a lock field that is not a whole number of preimages",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 13 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#13 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "payout to a stranger",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 22 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#22 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "receiver underpaid by 1 shannon",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 23 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#23 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "claimer keeps the LSP's change",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 25 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#25 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "a second batch cell sharing the payout output",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 12 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#12 })"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "claim with all 3 preimages, no signature, no extra input",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x04ca952b91eb364e5fe576a3b81d376a0f6da1a945cfe663de090d3922ef2c05"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "receiver holds 100 CKB",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "100 CKB, data 0x"
+    },
+    {
+      "scenario": "E: batch claim of 3 payments (ckb_hash, change to LSP)",
+      "name": "LSP got 61 CKB change",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "61 CKB, data 0x"
+    },
+    {
+      "scenario": "F: batch claim of 2 payments (sha256, no change output)",
+      "name": "preimages of a batch committed with the other algorithm",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
+    },
+    {
+      "scenario": "F: batch claim of 2 payments (sha256, no change output)",
+      "name": "claim with both preimages",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0xd7b49fcc951e539f9632af475e70d3db35cb54e53345c38a86a1416b8fac4f24"
+    },
+    {
+      "scenario": "F: batch claim of 2 payments (sha256, no change output)",
+      "name": "receiver holds 130 CKB",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "130 CKB, data 0x"
+    },
+    {
+      "scenario": "G: batch claim of 4 payments (xUDT, LSP fronts capacity)",
+      "name": "one preimage missing",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
+    },
+    {
+      "scenario": "G: batch claim of 4 payments (xUDT, LSP fronts capacity)",
+      "name": "tokens paid to a stranger",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 22 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#22 })"
+    },
+    {
+      "scenario": "G: batch claim of 4 payments (xUDT, LSP fronts capacity)",
+      "name": "fewer tokens than the cell holds",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 44 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#44 })"
+    },
+    {
+      "scenario": "G: batch claim of 4 payments (xUDT, LSP fronts capacity)",
+      "name": "claim with all 4 preimages",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x965e97b6dcc56af429cb1245b70116bed4b275ee81c4e5d67f293b20fc752ae2"
+    },
+    {
+      "scenario": "G: batch claim of 4 payments (xUDT, LSP fronts capacity)",
+      "name": "receiver holds the tokens on 142 CKB",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "142 CKB, data 0x40787d01000000000000000000000000"
+    },
+    {
+      "scenario": "G: batch claim of 4 payments (xUDT, LSP fronts capacity)",
+      "name": "LSP got 69 CKB change",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "69 CKB, data 0x"
+    },
+    {
+      "scenario": "I: batch claim of 50 payments",
+      "name": "49 of the 50 preimages",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#20 })"
+    },
+    {
+      "scenario": "I: batch claim of 50 payments",
+      "name": "claim with all 50 preimages (1886-byte transaction)",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x25c934736c5400054a0a2a81c65fe742bda939c04521b15ac38e1537b173a689"
+    },
+    {
+      "scenario": "I: batch claim of 50 payments",
+      "name": "receiver holds 130 CKB",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "130 CKB, data 0x"
+    },
+    {
+      "scenario": "H: batch cell refunded after expiry",
+      "name": "matured refund paid to a stranger",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 34 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#34 })"
+    },
+    {
+      "scenario": "H: batch cell refunded after expiry",
+      "name": "matured refund skimming more than FEE_CAP",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 35 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#35 })"
+    },
+    {
+      "scenario": "H: batch cell refunded after expiry",
+      "name": "refund with a mature since earlier than expiry",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 32 on page https://nervosnetwork.github.io/ckb-script-error-codes/by-data-hash/e179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b.html#32 })"
+    },
+    {
+      "scenario": "H: batch cell refunded after expiry",
+      "name": "refund to the LSP, no signature",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x96b9fd4c060097a41abcf4e430a71027b06770bc9e12371f3cbc50ba5f869213"
+    },
+    {
+      "scenario": "H: batch cell refunded after expiry",
+      "name": "LSP holds 161 CKB again",
+      "expect": "accepted",
+      "outcome": "accepted",
+      "ok": true,
+      "detail": "161 CKB, data 0x"
+    },
+    {
+      "scenario": "H: batch cell refunded after expiry",
+      "name": "batch claim after the cell was refunded",
+      "expect": "rejected",
+      "outcome": "rejected",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToResolve: Resolve failed Unknown(OutPoint(0x5cfee542f6f6512b747b7a9c6bc33d199daec73a82e557c2b36067fb173991c606000000))"
     }
   ]
 }
