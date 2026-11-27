@@ -350,7 +350,9 @@ export async function startTestEnv(
   await ensureChannel(nodes.payer, nodes.lsp, CHANNEL_FUNDING.payerToLsp, log);
   if (!options.watchtower) {
     await ensureChannel(nodes.lsp, nodes.receiver, CHANNEL_FUNDING.lspToReceiver, log);
-    await rebalance(nodes.lsp, nodes.payer, 500n * CKB, log);
+    // One full run moves 690 CKB from the payer to the LSP for good and needs
+    // 300 more in hand for the payments that are returned.
+    await rebalance(nodes.lsp, nodes.payer, 800n * CKB, log);
     await rebalance(nodes.receiver, nodes.lsp, 300n * CKB, log);
   }
 
