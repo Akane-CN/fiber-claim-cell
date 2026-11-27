@@ -33,6 +33,11 @@ export const KNOWN_DEPLOYMENTS: { mainnet?: Deployment; testnet?: Deployment } =
 
 export type ClaimArgs = {
   hashAlgorithm: HashAlgorithm;
+  /**
+   * The cell pays for several payments at once. `paymentHash` is then the
+   * commitment to their hashes (batchCommitment), not a payment hash.
+   */
+  batch?: boolean;
   paymentHash: ccc.Hex;
   /** First 20 bytes of the receiver lock script hash. */
   receiverLockHash: ccc.Hex;
@@ -49,6 +54,18 @@ export function hashPreimage(algorithm: HashAlgorithm, preimage: ccc.BytesLike):
     : ccc.hashCkb(preimage);
 }
 
+/**
+ * What a batch claim cell carries in place of a payment hash: the hash of the
+ * payment hashes concatenated in order. The claim reveals every preimage, in
+ * the same order.
+ */
+export function batchCommitment(algorithm: HashAlgorithm, paymentHashes: ccc.HexLike[]): ccc.Hex {
+  if (paymentHashes.length === 0) {
+    throw new Error("a batch needs at least one payment hash");
+  }
+  return hashPreimage(algorithm, ccc.bytesConcat(...paymentHashes));
+}
+
 export function lockHash20(script: ccc.ScriptLike): ccc.Hex {
   return ccc.hexFrom(ccc.bytesFrom(ccc.Script.from(script).hash()).slice(0, 20));
 }
@@ -56,7 +73,7 @@ export function lockHash20(script: ccc.ScriptLike): ccc.Hex {
 export function encodeClaimArgs(args: ClaimArgs): ccc.Hex {
   return ccc.hexFrom(
     ccc.bytesConcat(
-      [args.hashAlgorithm === "sha256" ? 1 : 0],
+      [(args.hashAlgorithm === "sha256" ? 1 : 0) | (args.batch ? 2 : 0)],
       args.paymentHash,
       args.receiverLockHash,
       args.refundLockHash,
@@ -71,7 +88,7 @@ export function decodeClaimArgs(hex: ccc.HexLike): ClaimArgs {
   if (raw.length !== ARGS_LEN) {
     throw new Error(`claim args must be ${ARGS_LEN} bytes, got ${raw.length}`);
   }
-  if ((raw[0] & 0xfe) !== 0) {
+  if ((raw[0] & 0xfc) !== 0) {
     throw new Error("claim args: reserved flag bits set");
   }
   const expiry = ccc.numLeFromBytes(raw.slice(73, 81));
@@ -79,7 +96,8 @@ export function decodeClaimArgs(hex: ccc.HexLike): ClaimArgs {
     throw new Error("claim args: expiry is not an absolute timestamp");
   }
   return {
-    hashAlgorithm: raw[0] === 1 ? "sha256" : "ckb_hash",
+    hashAlgorithm: (raw[0] & 1) === 1 ? "sha256" : "ckb_hash",
+    batch: (raw[0] & 2) === 2,
     paymentHash: ccc.hexFrom(raw.slice(1, 33)),
     receiverLockHash: ccc.hexFrom(raw.slice(33, 53)),
     refundLockHash: ccc.hexFrom(raw.slice(53, 73)),
@@ -132,12 +150,14 @@ export function ckbClaimCellCapacity(receiverCapacity: bigint, refundLock: ccc.S
 export function buildClaimTx(params: {
   deployment: Deployment;
   outPoint: ccc.OutPointLike;
-  preimage: ccc.Hex;
+  /** The preimage, or for a batch cell every preimage in the batch's order. */
+  preimage: ccc.Hex | ccc.Hex[];
   receiverLock: ccc.ScriptLike;
   refundLock: ccc.ScriptLike;
   receiverCapacity: bigint;
   change: bigint;
 }): ccc.Transaction {
+  const preimages = ccc.hexFrom(ccc.bytesConcat(...[params.preimage].flat()));
   const outputs = [{ lock: params.receiverLock, capacity: params.receiverCapacity }];
   if (params.change > 0n) {
     outputs.push({ lock: params.refundLock, capacity: params.change });
@@ -147,7 +167,7 @@ export function buildClaimTx(params: {
     inputs: [{ previousOutput: params.outPoint, since: 0n }],
     outputs,
     outputsData: outputs.map(() => "0x"),
-    witnesses: [ccc.hexFrom(ccc.WitnessArgs.from({ lock: params.preimage }).toBytes())],
+    witnesses: [ccc.hexFrom(ccc.WitnessArgs.from({ lock: preimages }).toBytes())],
   });
 }
 
@@ -175,18 +195,19 @@ export function buildRefundTx(params: {
 
 /**
  * How a transaction spent a claim cell: `undefined` if it does not spend that
- * cell at all, otherwise the preimage it revealed, or no preimage for a refund.
+ * cell at all, otherwise the preimages it revealed, in order, or none for a
+ * refund. A single cell's claim reveals one; a batch cell's, one per payment.
  *
  * The witness is read byte for byte the way the lock script reads it, not
- * with a strict molecule parser. The script looks only at the first 52 bytes,
- * so a claim may carry a witness a strict parser rejects; if this function
- * disagreed with the script, such a claim would pay the receiver without the
- * LSP ever seeing the preimage.
+ * with a strict molecule parser. The script looks only at the header and the
+ * lock field, so a claim may carry a witness a strict parser rejects; if this
+ * function disagreed with the script, such a claim would pay the receiver
+ * without the LSP ever seeing the preimages.
  */
 export function spendOfClaimCell(
   tx: ccc.Transaction,
   outPoint: ccc.OutPointLike,
-): { preimage?: ccc.Hex } | undefined {
+): { preimages: ccc.Hex[] } | undefined {
   const target = ccc.OutPoint.from(outPoint);
   const index = tx.inputs.findIndex((input) => input.previousOutput.eq(target));
   if (index < 0) {
@@ -194,22 +215,40 @@ export function spendOfClaimCell(
   }
   const witness = ccc.bytesFrom(tx.witnesses[index] ?? "0x");
   const u32 = (offset: number) =>
-    witness[offset] | (witness[offset + 1] << 8) | (witness[offset + 2] << 16) | (witness[offset + 3] << 24);
-  // WitnessArgs header (16 bytes), then the lock field: length 32, 32 bytes.
-  if (witness.length >= 52 && u32(4) === 16 && u32(8) - 16 === 36 && u32(16) === 32) {
-    return { preimage: ccc.hexFrom(witness.slice(20, 52)) };
+    (witness[offset] |
+      (witness[offset + 1] << 8) |
+      (witness[offset + 2] << 16) |
+      (witness[offset + 3] << 24)) >>>
+    0;
+  // WitnessArgs header (16 bytes), then the lock field: a 4-byte length and
+  // that many bytes, a whole number of 32-byte preimages.
+  if (witness.length < 20 || u32(4) !== 16) {
+    return { preimages: [] };
   }
-  return {};
+  const length = u32(16);
+  if (
+    length === 0 ||
+    length % 32 !== 0 ||
+    u32(8) - 16 !== length + 4 ||
+    witness.length < 20 + length
+  ) {
+    return { preimages: [] };
+  }
+  const preimages: ccc.Hex[] = [];
+  for (let offset = 20; offset < 20 + length; offset += 32) {
+    preimages.push(ccc.hexFrom(witness.slice(offset, offset + 32)));
+  }
+  return { preimages };
 }
 
-/** The preimage a spend of the claim cell revealed; undefined for a refund. */
-export function preimageFromSpendingTx(
+/** The preimages a spend of the claim cell revealed; empty for a refund. */
+export function preimagesFromSpendingTx(
   tx: ccc.Transaction,
   outPoint: ccc.OutPointLike,
-): ccc.Hex | undefined {
+): ccc.Hex[] {
   const how = spendOfClaimCell(tx, outPoint);
   if (how === undefined) {
     throw new Error("transaction does not spend the claim cell");
   }
-  return how.preimage;
+  return how.preimages;
 }

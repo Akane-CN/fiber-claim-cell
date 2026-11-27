@@ -268,7 +268,7 @@ async function main() {
       300_000,
       5000,
     );
-    const claim = buildClaimForVerifiedCell({ deployment, cell: verified, preimage: p.entry.preimage, receiverLock, refundLock });
+    const claim = buildClaimForVerifiedCell({ deployment, cell: verified, receiverLock, refundLock });
     p.claimTx = await client.sendTransaction(claim);
     save();
     await client.waitTransaction(p.claimTx, 1, 600_000, 3000);

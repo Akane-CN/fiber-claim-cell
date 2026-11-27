@@ -12,6 +12,14 @@
  *   D  outage  — the LSP crashes while sending a claim cell, restarts, then is
  *                down when the cell expires; a separate watcher refunds it.
  *
+ * And three for batch claim cells, where one cell pays for several payments:
+ *
+ *   E  batch         — three payments, each too small for a cell of its own,
+ *                      are paid out in one cell and claimed in one transaction.
+ *   F  batch refund  — nobody claims a batch cell; one refund returns every
+ *                      payment in it.
+ *   G  batch outage  — the LSP crashes while sending a batch cell and restarts.
+ *
  * Usage (from lsp/):
  *   TESTNET_PRIVATE_KEY=0x... NODE_USE_ENV_PROXY=1 npm run e2e
  */
@@ -39,7 +47,7 @@ import {
   waitFor,
   WORK_DIR,
 } from "./testnet-env.js";
-import { sweepExpiredClaimCells } from "./watch.js";
+import { findClaims, sweepExpiredClaimCells } from "./watch.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEPLOYMENT_PATH = resolve(HERE, "../../e2e/deployment.testnet.json");
@@ -109,6 +117,9 @@ async function main() {
     tWakeMs: 20_000n,
     wMinMs: 6n * HOUR,
     deltaMarginMs: 1n * HOUR,
+    // Batches here are flushed by count or by the receiver asking, never by
+    // the clock.
+    batch: { maxWaitMs: 6n * HOUR, maxCount: 3, claimWindowMs: 8n * HOUR },
     invoiceExpirySeconds: 3600n,
     wake: async (endpoint) => {
       await fetch(endpoint, { method: "POST" });
@@ -165,6 +176,69 @@ async function main() {
       hash_algorithm: "ckb_hash",
       hashes,
     });
+  const registerBatching = (lock: ccc.Script, hashes: Hex[]) =>
+    callLsp<{ receiverId: string; token: string }>(LSP_URL, "lsp_async_register", {
+      lock: { codeHash: lock.codeHash, hashType: lock.hashType, args: lock.args },
+      hash_algorithm: "ckb_hash",
+      hashes,
+      batching: true,
+    });
+  /** What the receiver is owed on chain for payments of these amounts, paid out together. */
+  const netPathB = (amounts: bigint[]) => {
+    const total = amounts.reduce((sum, a) => sum + a, 0n);
+    return total - lspConfig.feePathB.base - (total * lspConfig.feePathB.ppm) / 1_000_000n;
+  };
+  /** Claim cells on chain right now whose lock args are exactly `args`. */
+  const cellsWithArgs = async (args: Hex) => {
+    let count = 0;
+    for await (const found of client.findCells({ script: { codeHash: deployment.codeHash, hashType: "data2", args }, scriptType: "lock", scriptSearchMode: "exact", withData: false })) {
+      count += found ? 1 : 0;
+    }
+    return count;
+  };
+  /**
+   * The receiver's side of a batch claim: everything is taken from the LSP's
+   * list only to know where to look, and then checked against the chain.
+   */
+  const batchVerifyParams = (pending: PendingPayment[], pool: { preimage: Hex; hash: Hex }[], receiverLock: ccc.Script) => {
+    const cell = pending.find((p) => p.cell?.batch)!.cell!;
+    const members = cell.batch!.map((hash) => pending.find((p) => p.paymentHash === hash)!);
+    return {
+      client,
+      deployment,
+      outPoint: { txHash: cell.txHash, index: cell.index },
+      entry: cell.batch!.map((hash) => pool.find((e) => e.hash === hash)!),
+      hashAlgorithm: "ckb_hash" as const,
+      receiverLock,
+      minReceiverCapacity: netPathB(members.map((p) => BigInt(p.amount))),
+      minConfirmations: 4n,
+      marginSeconds: 3600n,
+    };
+  };
+  const waitConfirmed = (params: Parameters<typeof verifyClaimCell>[0]) =>
+    waitFor(
+      "claim cell to reach the required confirmations",
+      async () => {
+        try {
+          return await verifyClaimCell(params);
+        } catch (err) {
+          if (err instanceof ClaimCellRejected && /confirmations/.test(err.message)) {
+            return undefined;
+          }
+          throw err;
+        }
+      },
+      300_000,
+      5000,
+    );
+  const expectRejectedByReceiver = async (s: string, name: string, params: Parameters<typeof verifyClaimCell>[0], pattern: RegExp) => {
+    try {
+      await verifyClaimCell(params);
+      check(s, name, false, "accepted");
+    } catch (err) {
+      check(s, name, err instanceof ClaimCellRejected && pattern.test((err as Error).message), (err as Error).message);
+    }
+  };
   const requestInvoice = (receiverId: string, amount: bigint) =>
     callLsp<{ invoice: string; paymentHash: Hex }>(LSP_URL, "lsp_async_request_invoice", {
       receiver_id: receiverId,
@@ -291,7 +365,6 @@ async function main() {
     const claim = buildClaimForVerifiedCell({
       deployment,
       cell: verified,
-      preimage: entry.preimage,
       receiverLock,
       refundLock: info.refundLock,
     });
@@ -311,6 +384,87 @@ async function main() {
     check(s, "payer received the preimage the receiver put on chain", paid.payment_preimage === entry.preimage, `preimage ${paid.payment_preimage}`);
     await waitLspState(paymentHash, ["SETTLED"], 120_000).catch(() => undefined);
     check(s, "LSP read the preimage from L1 and settled upstream", lspState(paymentHash) === "SETTLED", `LSP state ${lspState(paymentHash)}`);
+  }
+
+
+  // ------------------------------------------------------------- E: batch
+  {
+    const s = "E: three small payments, one claim cell, one claim";
+    // 30 CKB each: none of them could be paid on chain alone, where a cell
+    // needs 61 CKB.
+    const amounts = [30n * CKB, 30n * CKB, 30n * CKB];
+    const receiverLock = await freshLock();
+    const pool = createHashPool(4, "ckb_hash");
+    const receiver = await registerBatching(receiverLock, pool.map((e) => e.hash));
+    const before = await payerBalance(nodes.payer, nodes.lsp.pubkey);
+    const hashes: Hex[] = [];
+    for (const amount of amounts.slice(0, 2)) {
+      const { invoice, paymentHash } = await requestInvoice(receiver.receiverId, amount);
+      await nodes.payer.rpc.sendPayment({ invoice });
+      hashes.push(paymentHash);
+      log(`${s}: payer sent ${paymentHash}`);
+    }
+    await Promise.all(hashes.map((h) => waitLspState(h, ["HELD"], 120_000)));
+    // Several ticks later the two are still waiting for company.
+    await sleep(15_000);
+    check(s, "two held payments wait for the batch, no cell is opened", hashes.every((h) => lspState(h) === "HELD" && !lsp.getPayment(h)!.cell), `states ${hashes.map(lspState).join(", ")}; exposure ${lsp.exposure(receiver.receiverId)}`);
+    const inflight = await Promise.all(hashes.map((h) => nodes.payer.rpc.getPayment(h)));
+    check(s, "both payments are pending for the payer meanwhile", inflight.every((p) => p.status === "Inflight"), `payer status ${inflight.map((p) => p.status).join(", ")}`);
+
+    // The third payment fills the batch.
+    {
+      const { invoice, paymentHash } = await requestInvoice(receiver.receiverId, amounts[2]);
+      await nodes.payer.rpc.sendPayment({ invoice });
+      hashes.push(paymentHash);
+      log(`${s}: payer sent ${paymentHash}`);
+    }
+    await Promise.all(hashes.map((h) => waitLspState(h, ["CELL_LIVE"], 300_000)));
+    const records = hashes.map((h) => lsp.getPayment(h)!);
+    const cell = records[0].cell!;
+    txs.batchCellCreate = EXPLORER + cell.txHash;
+    check(s, "the third payment made the LSP open one cell for all three", records.every((r) => r.cell!.txHash === cell.txHash && r.cell!.index === cell.index) && cell.batch?.length === 3 && (await cellsWithArgs(cell.args)) === 1, `${EXPLORER + cell.txHash} — batch of ${cell.batch?.length}`);
+    const onChain = await client.getCellLive({ txHash: cell.txHash, index: cell.index }, false);
+    const expectedNet = netPathB(amounts);
+    check(s, "the cell is no larger than a cell for one payment", !!onChain && ccc.bytesFrom(onChain.cellOutput.lock.args).length === 89 && BigInt(cell.receiverCapacity) === expectedNet, `args ${onChain ? ccc.bytesFrom(onChain.cellOutput.lock.args).length : "?"} bytes, capacity ${onChain ? ccc.fixedPointToString(onChain.cellOutput.capacity) : "?"} CKB, pays ${ccc.fixedPointToString(BigInt(cell.receiverCapacity))} CKB`);
+    check(s, "the LSP's committed CKB is the one cell, not three", lsp.exposure(receiver.receiverId) === BigInt(cell.capacity), `exposure ${ccc.fixedPointToString(lsp.exposure(receiver.receiverId))} CKB`);
+
+    // The receiver comes online and checks the cell against the chain.
+    const pending = await listPending(receiver.receiverId, receiver.token);
+    const verifyParams = batchVerifyParams(pending, pool, receiverLock);
+    await expectRejectedByReceiver(s, "receiver refuses a batch cell that pays less than the three payments are worth", { ...verifyParams, minReceiverCapacity: expectedNet + 1n }, /expected at least/);
+    await expectRejectedByReceiver(s, "receiver refuses when the LSP's list leaves a payment out", { ...verifyParams, entry: verifyParams.entry.slice(0, 2) }, /does not commit to exactly these payments/);
+    await expectRejectedByReceiver(s, "receiver refuses when the LSP's list is in another order", { ...verifyParams, entry: [verifyParams.entry[1], verifyParams.entry[0], verifyParams.entry[2]] }, /does not commit to exactly these payments/);
+    await expectRejectedByReceiver(s, "receiver refuses to treat a batch cell as a single payment's cell", { ...verifyParams, entry: verifyParams.entry[0] }, /is a batch cell/);
+    const verified = await waitConfirmed(verifyParams);
+    check(s, "receiver verified the batch cell on chain", true, `${verified.confirmations} confirmations, pays ${ccc.fixedPointToString(verified.args.receiverCapacity)} CKB for ${verified.preimages.length} payments`);
+
+    // A claim that holds back one preimage is not accepted by the chain.
+    const partial = buildClaimForVerifiedCell({ deployment, cell: { ...verified, preimages: verified.preimages.slice(0, 2) }, receiverLock, refundLock: info.refundLock });
+    try {
+      const txHash = await client.sendTransaction(partial, undefined, { maxFeeRate: 0 });
+      check(s, "the chain rejects a claim that reveals only two of the three preimages", false, `accepted ${txHash}`);
+    } catch (err) {
+      const message = String((err as Error).message).replace(/\s+/g, " ");
+      check(s, "the chain rejects a claim that reveals only two of the three preimages", /error code 20\b/.test(message), message.slice(0, 200));
+    }
+
+    const claim = buildClaimForVerifiedCell({ deployment, cell: verified, receiverLock, refundLock: info.refundLock });
+    const claimHash = await client.sendTransaction(claim);
+    txs.batchClaim = EXPLORER + claimHash;
+    await client.waitTransaction(claimHash, 0, 600_000, 3000);
+    const received = await client.getCell({ txHash: claimHash, index: 0 });
+    check(s, "one claim, with no signature and no CKB of the receiver's, paid all three", !!received && received.cellOutput.lock.eq(receiverLock) && received.cellOutput.capacity === expectedNet, `${EXPLORER + claimHash} — receiver holds ${received ? ccc.fixedPointToString(received.cellOutput.capacity) : "?"} CKB`);
+
+    const paid = await Promise.all(hashes.map((h) => waitPayment(nodes.payer, h, 300_000)));
+    check(s, "all three of the payer's payments succeeded after the claim", paid.every((p) => p.status === "Success"), `status ${paid.map((p) => p.status).join(", ")}`);
+    check(s, "the payer holds each payment's own preimage", paid.every((p, i) => p.payment_preimage === pool.find((e) => e.hash === hashes[i])!.preimage), `preimages ${paid.map((p) => p.payment_preimage?.slice(0, 10)).join(", ")}…`);
+    await Promise.all(hashes.map((h) => waitLspState(h, ["SETTLED"], 120_000).catch(() => undefined)));
+    check(s, "LSP read all three preimages from L1 and settled each invoice", hashes.every((h) => lspState(h) === "SETTLED"), `LSP states ${hashes.map(lspState).join(", ")}`);
+    await sleep(3000);
+    const after = await payerBalance(nodes.payer, nodes.lsp.pubkey);
+    const fees = paid.reduce((sum, p) => sum + BigInt(p.fee), 0n);
+    check(s, "payer paid exactly the three invoices plus routing fees", before - after === 90n * CKB + fees, `paid ${ccc.fixedPointToString(before - after)} CKB (fees ${fees} shannons)`);
+    check(s, "no CKB is left committed for this receiver", lsp.exposure(receiver.receiverId) === 0n, `exposure ${lsp.exposure(receiver.receiverId)}`);
   }
 
   // ------------------------------------------------------------- C: refund
@@ -358,6 +512,46 @@ async function main() {
     check(s, "payer's channel balance is back to what it was", after === before, `before ${ccc.fixedPointToString(before)} CKB, after ${ccc.fixedPointToString(after)} CKB`);
     const lspInvoice = await nodes.lsp.rpc.invoiceStatus(paymentHash);
     check(s, "LSP's invoice is cancelled", lspInvoice === "Cancelled", `invoice ${lspInvoice}`);
+  }
+
+
+  // ------------------------------------------------------ F: batch refund
+  {
+    const s = "F: nobody claims a batch cell, one refund returns both payments";
+    const amounts = [100n * CKB, 100n * CKB];
+    const receiverLock = await freshLock();
+    const pool = createHashPool(2, "ckb_hash");
+    const receiver = await registerBatching(receiverLock, pool.map((e) => e.hash));
+    // Still the 90-second test expiry set in scenario C.
+    const before = await payerBalance(nodes.payer, nodes.lsp.pubkey);
+    const hashes: Hex[] = [];
+    for (const amount of amounts) {
+      const { invoice, paymentHash } = await requestInvoice(receiver.receiverId, amount);
+      await nodes.payer.rpc.sendPayment({ invoice });
+      hashes.push(paymentHash);
+      log(`${s}: payer sent ${paymentHash}`);
+    }
+    await Promise.all(hashes.map((h) => waitLspState(h, ["HELD"], 120_000)));
+    await sleep(10_000);
+    check(s, "two payments of a batch of up to three keep waiting", hashes.every((h) => lspState(h) === "HELD" && !lsp.getPayment(h)!.cell), `states ${hashes.map(lspState).join(", ")}`);
+    // The receiver does not want to wait for a third.
+    const flushed = await callLsp<{ held: number }>(LSP_URL, "lsp_async_flush", { receiver_id: receiver.receiverId }, receiver.token);
+    await Promise.all(hashes.map((h) => waitLspState(h, ["CELL_LIVE", "REFUNDING", "FAILED"], 300_000)));
+    const cell = lsp.getPayment(hashes[0])!.cell!;
+    txs.batchRefundCellCreate = EXPLORER + cell.txHash;
+    check(s, "the receiver's request flushed the batch into one cell", flushed.held === 2 && hashes.every((h) => lsp.getPayment(h)!.cell!.txHash === cell.txHash) && cell.batch?.length === 2, `${EXPLORER + cell.txHash} — batch of ${cell.batch?.length}`);
+
+    await Promise.all(hashes.map((h) => waitLspState(h, ["FAILED"], 20 * 60_000)));
+    const records = hashes.map((h) => lsp.getPayment(h)!);
+    txs.batchRefund = EXPLORER + records[0].refundTxHash;
+    check(s, "LSP refunded the batch cell after expiry, with one transaction", !!records[0].refundTxHash && records.every((r) => r.refundTxHash === records[0].refundTxHash), EXPLORER + records[0].refundTxHash);
+    const failed = await Promise.all(hashes.map((h) => waitPayment(nodes.payer, h, 180_000)));
+    check(s, "both of the payer's payments failed cleanly", failed.every((p) => p.status === "Failed"), `status ${failed.map((p) => p.status).join(", ")}`);
+    await sleep(3000);
+    const after = await payerBalance(nodes.payer, nodes.lsp.pubkey);
+    check(s, "payer's channel balance is back to what it was", after === before, `before ${ccc.fixedPointToString(before)} CKB, after ${ccc.fixedPointToString(after)} CKB`);
+    const invoices = await Promise.all(hashes.map((h) => nodes.lsp.rpc.invoiceStatus(h)));
+    check(s, "both of the LSP's invoices are cancelled", invoices.every((i) => i === "Cancelled"), `invoices ${invoices.join(", ")}`);
   }
 
   // ------------------------------------------------------------- D: outage
@@ -446,6 +640,83 @@ async function main() {
     await sleep(3000);
     const after = await payerBalance(nodes.payer, nodes.lsp.pubkey);
     check(s, "payer's payment failed cleanly and its balance is back", failed.status === "Failed" && after === before, `status ${failed.status}; before ${ccc.fixedPointToString(before)} CKB, after ${ccc.fixedPointToString(after)} CKB`);
+    check(s, "no CKB is left committed to claim cells", lsp3.exposure() === 0n, `exposure ${lsp3.exposure()}`);
+  }
+
+
+  // ------------------------------------------------------ G: batch outage
+  {
+    const s = "G: LSP crashes while sending a batch cell; the batch is neither split nor paid twice";
+    const amounts = [100n * CKB, 100n * CKB];
+    const receiverLock = await freshLock();
+    const pool = createHashPool(2, "ckb_hash");
+    const batchConfig: LspConfig = { ...lspConfig, testClaimExpirySeconds: undefined };
+
+    // First life: the node connection drops exactly when the cell is sent.
+    let dropSends = 1;
+    const flaky = new Proxy(client, {
+      get(target, prop, self) {
+        if (prop === "sendTransaction" && dropSends > 0) {
+          return async () => {
+            dropSends -= 1;
+            throw new Error("simulated crash: connection lost while sending");
+          };
+        }
+        const value = Reflect.get(target, prop, self);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const lsp1 = new AsyncReceiveLsp({ ...batchConfig, client: flaky, log: (m) => log(`lsp#4: ${m}`) });
+    await lsp1.init();
+    const receiver = lsp1.register({ lock: receiverLock, hashAlgorithm: "ckb_hash", hashes: pool.map((e) => e.hash), batching: true });
+    const hashes: Hex[] = [];
+    for (const amount of amounts) {
+      const { invoice, paymentHash } = await lsp1.requestInvoice({ receiverId: receiver.receiverId, amount });
+      await nodes.payer.rpc.sendPayment({ invoice });
+      hashes.push(paymentHash);
+      log(`${s}: payer sent ${paymentHash}`);
+    }
+    await waitFor("lsp#4 to hold both payments", async () => { await lsp1.tick(); return hashes.every((h) => lsp1.getPayment(h)?.state === "HELD"); }, 120_000, 2000);
+    lsp1.flush(receiver.receiverId, receiver.token);
+    await lsp1.tick();
+    const crashed = hashes.map((h) => lsp1.getPayment(h)!);
+    const recorded = crashed[0].cell?.txHash;
+    const seen = recorded ? await client.getTransaction(recorded) : undefined;
+    check(s, "both payments are on record with the same cell before it is on the network", crashed.every((p) => p.state === "CELL_PENDING" && p.cell?.txHash === recorded) && !!recorded && dropSends === 0 && (!seen || seen.status === "unknown"), `states ${crashed.map((p) => p.state).join(", ")}, recorded ${recorded}, node knows it: ${seen?.status ?? "no"}`);
+
+    // Second life: restart from the state file.
+    const lsp2 = new AsyncReceiveLsp({ ...batchConfig, log: (m) => log(`lsp#5: ${m}`) });
+    await lsp2.init();
+    await waitFor("lsp#5 to get the batch cell confirmed", async () => { await lsp2.tick(); return hashes.every((h) => lsp2.getPayment(h)?.state === "CELL_LIVE"); }, 300_000, 3000);
+    const cell = lsp2.getPayment(hashes[0])!.cell!;
+    txs.batchOutageCellCreate = EXPLORER + cell.txHash;
+    const cellCount = await cellsWithArgs(cell.args);
+    check(s, "after the restart the same transaction was sent, and one batch cell exists", cell.txHash === recorded && hashes.every((h) => lsp2.getPayment(h)!.cell!.txHash === recorded) && cellCount === 1, `${EXPLORER + cell.txHash} — ${cellCount} cell(s) for this batch`);
+
+    // The receiver claims while the LSP is down again.
+    const pending = lsp2.listPending(receiver.receiverId, receiver.token);
+    const verified = await waitConfirmed(batchVerifyParams(pending, pool, receiverLock));
+    const claim = buildClaimForVerifiedCell({ deployment, cell: verified, receiverLock, refundLock: info.refundLock });
+    const claimHash = await client.sendTransaction(claim);
+    txs.batchOutageClaim = EXPLORER + claimHash;
+    await client.waitTransaction(claimHash, 0, 600_000, 3000);
+    const received = await client.getCell({ txHash: claimHash, index: 0 });
+    check(s, "the receiver claimed the batch while the LSP was down", !!received && received.cellOutput.lock.eq(receiverLock) && received.cellOutput.capacity === netPathB(amounts), `${EXPLORER + claimHash} — receiver holds ${received ? ccc.fixedPointToString(received.cellOutput.capacity) : "?"} CKB`);
+
+    // A relay that holds no key finds both preimages in the one claim.
+    const relayed = await waitFor("the relay to see the claim", async () => {
+      const claims = await findClaims({ client, deployment, refundLocks: [info.refundLock], fromBlock: (await client.getTipHeader()).number - 200n });
+      const mine = claims.filter((c) => c.txHash === claimHash);
+      return mine.length > 0 ? mine : undefined;
+    }, 120_000, 5000);
+    check(s, "a keyless relay recovers each payment's hash and preimage from the batch claim", relayed.length === 2 && hashes.every((h) => relayed.some((c) => c.paymentHash === h && c.preimage === pool.find((e) => e.hash === h)!.preimage)), `${relayed.length} claims: ${relayed.map((c) => c.paymentHash.slice(0, 10)).join(", ")}…`);
+
+    // Third life: the LSP comes back, reads the claim from the chain, settles both.
+    const lsp3 = new AsyncReceiveLsp({ ...batchConfig, log: (m) => log(`lsp#6: ${m}`) });
+    await lsp3.init();
+    await waitFor("lsp#6 to settle both payments", async () => { await lsp3.tick(); return hashes.every((h) => lsp3.getPayment(h)?.state === "SETTLED"); }, 300_000, 3000);
+    const paid = await Promise.all(hashes.map((h) => waitPayment(nodes.payer, h, 180_000)));
+    check(s, "the restarted LSP settled both payments from what is on chain", paid.every((p, i) => p.status === "Success" && p.payment_preimage === pool.find((e) => e.hash === hashes[i])!.preimage), `status ${paid.map((p) => p.status).join(", ")}`);
     check(s, "no CKB is left committed to claim cells", lsp3.exposure() === 0n, `exposure ${lsp3.exposure()}`);
   }
 

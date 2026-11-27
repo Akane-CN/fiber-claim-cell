@@ -22,6 +22,12 @@ export const PAY_TO = params.get("to");
  * A raw private key in the URL, for automated tests only. It is honoured only
  * in a build made with VITE_DEV_SIGNER=1 and never in a normal build.
  */
+/**
+ * Register as a batching receiver: small payments are collected together, in
+ * one claim. An operator turns it on at build time; a test build may also turn
+ * it on from the URL. It only takes effect at an LSP that offers batching.
+ */
+export const BATCHING = (override("batch") ?? import.meta.env.VITE_BATCHING) === "1";
 export const DEV_KEY = import.meta.env.VITE_DEV_SIGNER === "1" ? params.get("devkey") : null;
 
 export type ScriptJson = { codeHash: string; hashType: string; args: string };
@@ -34,6 +40,8 @@ export type LspInfo = {
   feePathB: { base: string; ppm: string };
   deltaMarginMs: string;
   minConfirmations: number;
+  /** Present when the LSP offers batching. */
+  batch?: { maxWaitMs: string; maxCount: number; flushAmount?: string; claimWindowMs: string };
 };
 
 export type CellInfo = {
@@ -42,6 +50,8 @@ export type CellInfo = {
   capacity: string;
   receiverCapacity: string;
   expirySeconds: string;
+  /** For a batch cell: the payment hashes it pays for, in order. */
+  batch?: `0x${string}`[];
 };
 
 export type PaymentInfo = {
@@ -79,6 +89,7 @@ export function payLink(receiverId: string): string {
   url.search = "";
   url.hash = "";
   for (const name of ["lsp", "rpc"]) {
+    // Not "batch": that is the receiver's choice, and the payer's page has no use for it.
     const value = override(name);
     if (value) {
       url.searchParams.set(name, value);

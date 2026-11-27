@@ -15,7 +15,7 @@ import {
   verifyClaimCell,
 } from "../../lsp/src/receiver.js";
 import { type Deployment, KNOWN_DEPLOYMENTS } from "../../lsp/src/claim.js";
-import { copy, DEV_KEY, h, lsp, type LspInfo, payLink, type PaymentInfo } from "./api.js";
+import { BATCHING, copy, DEV_KEY, h, lsp, type LspInfo, payLink, type PaymentInfo } from "./api.js";
 
 const BATCH = 16;
 const POLL_MS = 4000;
@@ -135,12 +135,16 @@ export function renderReceive(root: HTMLElement, client: ccc.Client, info: LspIn
     };
     growPool(BATCH);
 
+    // Small payments wait at the LSP and are collected together, if the
+    // operator of this page chose that and the LSP offers it.
+    const batching = BATCHING && !!info.batch;
     status.textContent = "Registering with the LSP…";
     const registration = await lsp<{ receiverId: string; registered: number }>("register", {
       lock: { codeHash: lock.codeHash, hashType: lock.hashType, args: lock.args },
       hash_algorithm: "ckb_hash",
       hashes: [...preimages.keys()],
       auth_hash: auth.authHash,
+      batching: batching || undefined,
     });
     const receiverId = registration.receiverId;
     growPool(registration.registered);
@@ -151,6 +155,14 @@ export function renderReceive(root: HTMLElement, client: ccc.Client, info: LspIn
     const copyButton = h("button", { class: "secondary", type: "button" }, "Copy link");
     copyButton.addEventListener("click", () => void copy(link, copyButton));
     const list = h("div", { id: "payments" });
+    const collect = h("button", { class: "secondary", type: "button", id: "collect-now" }, "Collect now");
+    collect.hidden = true;
+    collect.addEventListener("click", () => {
+      collect.disabled = true;
+      lsp("flush", { receiver_id: receiverId }, auth.token)
+        .catch(() => undefined)
+        .finally(() => (collect.disabled = false));
+    });
     const empty = h("p", { class: "muted" }, "No payments yet. Share the link above to get paid.");
     status.textContent = "";
     document.getElementById("connect-card")!.hidden = true;
@@ -165,7 +177,7 @@ export function renderReceive(root: HTMLElement, client: ccc.Client, info: LspIn
         h("div", { class: "row" }, copyButton),
         h("p", { class: "muted" }, "Anyone with this link can get a Fiber invoice that pays you."),
       ),
-      h("div", { class: "card" }, h("h2", {}, "Payments"), empty, list),
+      h("div", { class: "card" }, h("h2", {}, "Payments"), empty, list, h("div", { class: "row" }, collect)),
     );
 
     const claimsKey = `fcc.claims.${receiverId}`;
@@ -179,7 +191,10 @@ export function renderReceive(root: HTMLElement, client: ccc.Client, info: LspIn
       amount - BigInt(info.feePathB.base) - (amount * BigInt(info.feePathB.ppm)) / 1_000_000n;
 
     /** Decides what to show for one payment, claiming it when that is safe. */
-    async function describe(payment: PaymentInfo): Promise<{ tag: string; cls: string; text: string; link?: string }> {
+    async function describe(
+      payment: PaymentInfo,
+      all: PaymentInfo[],
+    ): Promise<{ tag: string; cls: string; text: string; link?: string }> {
       const claimed = claims[payment.paymentHash];
       switch (payment.state) {
         case "SETTLED":
@@ -187,6 +202,10 @@ export function renderReceive(root: HTMLElement, client: ccc.Client, info: LspIn
         case "FAILED":
           return { tag: "Returned", cls: "bad", text: "Not collected in time. The payer got it back." };
         case "HELD":
+          if (batching) {
+            return { tag: "Arrived", cls: "warn", text: "Waiting to be collected together with your other payments." };
+          }
+          return { tag: "Arrived", cls: "warn", text: "The LSP is preparing it for you." };
         case "FORWARDING":
           return { tag: "Arrived", cls: "warn", text: "The LSP is preparing it for you." };
         case "CELL_PENDING":
@@ -206,42 +225,60 @@ export function renderReceive(root: HTMLElement, client: ccc.Client, info: LspIn
       if (!payment.cell) {
         return { tag: payment.state, cls: "warn", text: payment.note ?? "" };
       }
-      const preimage = preimages.get(payment.paymentHash);
-      if (!preimage) {
+      // A batch cell pays for several payments at once. The LSP says which;
+      // the page recomputes the cell's commitment from its own preimages for
+      // exactly those, so a list that is wrong in any way fails the check.
+      const hashes = payment.cell.batch ?? [payment.paymentHash];
+      const members = hashes.map((hash) => all.find((p) => p.paymentHash === hash));
+      const entries = hashes.map((hash) => ({ hash, preimage: preimages.get(hash) }));
+      if (new Set(hashes).size !== hashes.length || !hashes.includes(payment.paymentHash)) {
+        return { tag: "Not claimed", cls: "bad", text: "The LSP's list of payments in this cell is not consistent." };
+      }
+      if (entries.some((e) => !e.preimage) || members.some((m) => !m)) {
         return { tag: "Unknown", cls: "bad", text: "This payment was not set up from this wallet." };
       }
+      // One preimage must never be revealed for two cells.
+      if (members.some((m) => m!.cell?.txHash !== payment.cell!.txHash || m!.cell?.index !== payment.cell!.index)) {
+        return { tag: "Not claimed", cls: "bad", text: "A payment in this cell is also listed in another cell." };
+      }
+      const known = entries as { hash: `0x${string}`; preimage: ccc.Hex }[];
+      const total = members.reduce((sum, m) => sum + BigInt(m!.amount), 0n);
+      const cellKey = `${payment.cell.txHash}#${payment.cell.index}`;
       try {
         // Nothing the LSP reported is trusted here: the cell is read from the
-        // chain and checked before the preimage leaves this page.
+        // chain and checked before any preimage leaves this page.
         const cell = await verifyClaimCell({
           client,
           deployment,
           outPoint: { txHash: payment.cell.txHash, index: payment.cell.index },
-          entry: { preimage, hash: payment.paymentHash },
+          entry: payment.cell.batch ? known : known[0],
           hashAlgorithm: "ckb_hash",
           receiverLock: lock,
-          minReceiverCapacity: netOf(BigInt(payment.amount)),
+          minReceiverCapacity: netOf(total),
           minConfirmations,
           marginSeconds,
         });
-        if (!claiming.has(payment.paymentHash)) {
-          claiming.add(payment.paymentHash);
+        if (!claiming.has(cellKey)) {
+          claiming.add(cellKey);
           const tx = buildClaimForVerifiedCell({
             deployment,
             cell,
-            preimage,
             receiverLock: lock,
             refundLock: info.refundLock as ccc.ScriptLike,
           });
-          store(claimTxKey(payment.paymentHash), ccc.hexFrom(tx.toBytes()));
+          for (const hash of hashes) {
+            store(claimTxKey(hash), ccc.hexFrom(tx.toBytes()));
+          }
           const txHash = await client.sendTransaction(tx);
-          claims[payment.paymentHash] = txHash;
+          for (const hash of hashes) {
+            claims[hash] = txHash;
+          }
           store(claimsKey, JSON.stringify(claims));
           return { tag: "Claimed", cls: "ok", text: "Collected. Finishing up.", link: txHash };
         }
         return { tag: "Claiming", cls: "warn", text: "Sending the claim." };
       } catch (err) {
-        claiming.delete(payment.paymentHash);
+        claiming.delete(cellKey);
         const message = (err as Error).message;
         if (err instanceof ClaimCellRejected && /confirmations/.test(message)) {
           return { tag: "Confirming", cls: "warn", text: `Waiting for confirmations (${message.replace(/^claim cell has /, "")}).` };
@@ -268,9 +305,10 @@ export function renderReceive(root: HTMLElement, client: ccc.Client, info: LspIn
         }
         const visible = result.payments.filter((p) => p.state !== "OPEN");
         empty.hidden = visible.length > 0;
+        collect.hidden = !(batching && visible.some((p) => p.state === "HELD"));
         const rows: HTMLElement[] = [];
         for (const payment of visible) {
-          const view = await describe(payment);
+          const view = await describe(payment, result.payments);
           const what = h("span", { class: "what" }, view.text);
           if (view.link) {
             what.append(" ", h("a", { href: explorer + view.link, target: "_blank", rel: "noreferrer" }, "View"));
@@ -279,7 +317,9 @@ export function renderReceive(root: HTMLElement, client: ccc.Client, info: LspIn
             h(
               "div",
               { class: "pay", "data-hash": payment.paymentHash, "data-status": view.tag },
-              h("span", { class: "amt" }, `${ccc.fixedPointToString(netOf(BigInt(payment.amount)))} CKB`),
+              // Batched payments share one fee, taken when they are collected,
+              // so each is shown as it was paid.
+              h("span", { class: "amt" }, `${ccc.fixedPointToString(batching ? BigInt(payment.amount) : netOf(BigInt(payment.amount)))} CKB`),
               h("span", { class: `tag ${view.cls}` }, view.tag),
               what,
             ),

@@ -9,6 +9,7 @@ import { ccc } from "@ckb-ccc/core";
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
+  batchCommitment,
   buildClaimTx,
   CKB,
   type ClaimArgs,
@@ -101,6 +102,8 @@ export type VerifiedClaimCell = {
   args: ClaimArgs;
   capacity: bigint;
   confirmations: bigint;
+  /** What the claim must reveal: one preimage, or a batch's in order. */
+  preimages: ccc.Hex[];
 };
 
 /**
@@ -112,7 +115,12 @@ export async function verifyClaimCell(params: {
   /** The lock deployment the receiver recorded at registration. */
   deployment: Deployment;
   outPoint: ccc.OutPointLike;
-  entry: PoolEntry;
+  /**
+   * The receiver's own entry for the payment. For a batch cell, its entries
+   * for every payment the LSP says the cell covers, in the LSP's order; the
+   * cell's commitment is recomputed from them.
+   */
+  entry: PoolEntry | PoolEntry[];
   hashAlgorithm: HashAlgorithm;
   receiverLock: ccc.ScriptLike;
   /** The least the receiver agreed to be paid on chain. */
@@ -142,11 +150,29 @@ export async function verifyClaimCell(params: {
   } catch (err) {
     throw new ClaimCellRejected(`malformed claim args: ${(err as Error).message}`);
   }
-  if (args.hashAlgorithm !== params.hashAlgorithm || args.paymentHash !== params.entry.hash) {
-    throw new ClaimCellRejected("claim cell is for a different payment hash");
+  const entries = [params.entry].flat();
+  if (args.batch !== Array.isArray(params.entry)) {
+    throw new ClaimCellRejected(
+      args.batch ? "claim cell is a batch cell" : "claim cell is not a batch cell",
+    );
   }
-  if (hashPreimage(args.hashAlgorithm, params.entry.preimage) !== args.paymentHash) {
-    throw new ClaimCellRejected("own preimage does not match the payment hash");
+  if (entries.length === 0 || new Set(entries.map((e) => e.hash)).size !== entries.length) {
+    throw new ClaimCellRejected("the batch is empty or names a payment twice");
+  }
+  for (const entry of entries) {
+    if (hashPreimage(params.hashAlgorithm, entry.preimage) !== entry.hash) {
+      throw new ClaimCellRejected("own preimage does not match the payment hash");
+    }
+  }
+  const expected = args.batch
+    ? batchCommitment(params.hashAlgorithm, entries.map((e) => e.hash))
+    : entries[0].hash;
+  if (args.hashAlgorithm !== params.hashAlgorithm || args.paymentHash !== expected) {
+    throw new ClaimCellRejected(
+      args.batch
+        ? "claim cell does not commit to exactly these payments"
+        : "claim cell is for a different payment hash",
+    );
   }
   if (args.receiverLockHash !== lockHash20(params.receiverLock)) {
     throw new ClaimCellRejected("claim cell pays a different lock");
@@ -196,7 +222,7 @@ export async function verifyClaimCell(params: {
   if (nowSeconds + params.marginSeconds > args.expirySeconds) {
     throw new ClaimCellRejected("too close to the claim cell's expiry to claim safely");
   }
-  return { outPoint, args, capacity, confirmations };
+  return { outPoint, args, capacity, confirmations, preimages: entries.map((e) => e.preimage) };
 }
 
 /**
@@ -206,7 +232,6 @@ export async function verifyClaimCell(params: {
 export function buildClaimForVerifiedCell(params: {
   deployment: Deployment;
   cell: VerifiedClaimCell;
-  preimage: ccc.Hex;
   receiverLock: ccc.ScriptLike;
   /** The LSP's refund lock, needed in full to build the change output. */
   refundLock: ccc.ScriptLike;
@@ -219,7 +244,7 @@ export function buildClaimForVerifiedCell(params: {
   return buildClaimTx({
     deployment: params.deployment,
     outPoint: cell.outPoint,
-    preimage: params.preimage,
+    preimage: cell.preimages,
     receiverLock: params.receiverLock,
     refundLock: params.refundLock,
     receiverCapacity: cell.args.receiverCapacity,

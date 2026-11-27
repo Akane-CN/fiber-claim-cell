@@ -12,11 +12,17 @@
  *   - the signed claim-cell transaction is written to disk before it is
  *     broadcast, so after a crash the same transaction is sent again instead
  *     of a second one being built.
+ *
+ * A receiver that opted into batching has its held payments paid out together:
+ * they wait in HELD until the batch is flushed, and then share one claim cell
+ * that commits to all their hashes. From then on each payment still runs
+ * through the states on its own; what they share is the cell.
  */
 import { ccc } from "@ckb-ccc/core";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
+  batchCommitment,
   buildRefundTx,
   ckbClaimCellCapacity,
   claimLock,
@@ -106,6 +112,11 @@ export type LspConfig = {
    * the preimage relay. While any check fails no new cell is opened.
    */
   healthChecks?: (() => Promise<void>)[];
+  /**
+   * Batching, for receivers that asked for it at registration. Without this
+   * every payment gets its own claim cell.
+   */
+  batch?: BatchPolicy;
   /** Confirmations a refund needs before the incoming payment is released. Default 6. */
   refundConfirmations?: number;
   /** Unpaid invoices one receiver may have outstanding. Default 32. */
@@ -125,6 +136,20 @@ export type LspConfig = {
   log?: (message: string) => void;
 };
 
+export type BatchPolicy = {
+  /** A batch is flushed once its oldest payment has been held this long. */
+  maxWaitMs: bigint;
+  /** A batch is flushed once it holds this many payments; also its largest size. */
+  maxCount: number;
+  /** A batch is flushed once the receiver's total net amount reaches this. */
+  flushAmount?: bigint;
+  /**
+   * The claim window a batch must still have when it is flushed because time
+   * is running out for its earliest payment. Must be longer than W_min.
+   */
+  claimWindowMs: bigint;
+};
+
 type ReceiverRecord = {
   id: string;
   /** Random bearer token, for receivers registered without an auth hash. */
@@ -136,6 +161,10 @@ type ReceiverRecord = {
   wakeEndpoint?: string;
   hashAlgorithm: HashAlgorithm;
   hashes: Record<Hex, "free" | "used">;
+  /** Held payments are paid out together, in one claim cell per batch. */
+  batching?: boolean;
+  /** The receiver asked for whatever is held to be paid out now. */
+  flushRequested?: boolean;
 };
 
 type CellRecord = {
@@ -148,6 +177,13 @@ type CellRecord = {
   expirySeconds: string;
   /** The signed creation transaction, kept so that it can be sent again. */
   signedTx?: Hex;
+  /**
+   * For a batch cell: the payment hashes it commits to, in order. Every
+   * payment in the batch carries the same cell record.
+   */
+  batch?: Hex[];
+  /** For a batch cell: this payment's part of `capacity`, for the limits. */
+  share?: string;
 };
 
 type PaymentRecord = {
@@ -268,6 +304,12 @@ export class AsyncReceiveLsp {
       tWakeMs: c.tWakeMs.toString(),
       deltaMarginMs: c.deltaMarginMs.toString(),
       minConfirmations: c.minConfirmations ?? 24,
+      batch: c.batch && {
+        maxWaitMs: c.batch.maxWaitMs.toString(),
+        maxCount: c.batch.maxCount,
+        flushAmount: c.batch.flushAmount?.toString(),
+        claimWindowMs: c.batch.claimWindowMs.toString(),
+      },
       nodePubkey: (await c.fiber.nodeInfo()).pubkey,
     };
   }
@@ -284,8 +326,13 @@ export class AsyncReceiveLsp {
      * another device lands on the same record instead of creating a new one.
      */
     authHash?: Hex;
+    /** Pay held payments out together, one claim cell per batch. */
+    batching?: boolean;
   }) {
     const lock = ccc.Script.from(params.lock);
+    if (params.batching && !this.config.batch) {
+      throw new LspError("this LSP does not batch payments");
+    }
     if (params.hashAlgorithm !== "ckb_hash" && params.hashAlgorithm !== "sha256") {
       throw new LspError("hash_algorithm must be ckb_hash or sha256");
     }
@@ -316,6 +363,7 @@ export class AsyncReceiveLsp {
       wakeEndpoint: params.wakeEndpoint,
       hashAlgorithm: params.hashAlgorithm,
       hashes: {},
+      batching: params.batching || undefined,
     };
     this.state.receivers[receiver.id] = receiver;
     this.addHashesTo(receiver, params.hashes);
@@ -456,6 +504,23 @@ export class AsyncReceiveLsp {
         eInMs: p.eInMs,
         cell: p.cell,
       }));
+  }
+
+  /**
+   * A batching receiver asks for what is held to be paid out now instead of
+   * waiting for more payments. Takes effect on the next tick.
+   */
+  flush(receiverId: string, token: string) {
+    const receiver = this.authenticate(receiverId, token);
+    if (!receiver.batching) {
+      throw new LspError("this receiver does not batch payments");
+    }
+    const held = this.heldForBatch(receiver).length;
+    if (held > 0) {
+      receiver.flushRequested = true;
+      this.persist();
+    }
+    return { held };
   }
 
   /** Every payment of this receiver, finished ones included, newest first. */
@@ -661,6 +726,10 @@ export class AsyncReceiveLsp {
       return;
     }
 
+    if (receiver.batching && c.batch) {
+      return this.stepHeldBatching(payment, receiver, pathAOpen);
+    }
+
     const amount = BigInt(payment.amount);
     const receiverLock = ccc.Script.from(receiver.lock);
     const receiverCapacity = applyFee(amount, c.feePathB);
@@ -672,9 +741,11 @@ export class AsyncReceiveLsp {
 
     if (pathBOpen) {
       const { capacity } = ckbClaimCellCapacity(receiverCapacity, this.refundLock);
-      const over = this.overExposure(payment, capacity) ?? (await this.unhealthy());
+      const over =
+        this.overExposure(receiver.id, capacity, [{ peer: payment.upstreamPeer, share: capacity }]) ??
+        (await this.unhealthy());
       if (!over) {
-        return this.createClaimCell(payment, receiver, receiverLock, receiverCapacity, tClaimMs);
+        return this.createClaimCell([payment], receiver, receiverLock, receiverCapacity, tClaimMs);
       }
       // Room may appear as other cells are claimed or refunded; until the
       // claim window closes this payment simply waits.
@@ -689,21 +760,139 @@ export class AsyncReceiveLsp {
     }
   }
 
+  /** Whether there is still time to open a claim cell for this payment. */
+  private claimWindowOpen(payment: PaymentRecord, now: bigint, window = this.config.wMinMs) {
+    const tClaimMs = BigInt(payment.eInMs!) - this.config.deltaSettleMs;
+    return now + window + this.config.deltaMarginMs <= tClaimMs;
+  }
+
+  /** This receiver's held payments that have no claim cell yet, oldest first. */
+  private heldForBatch(receiver: ReceiverRecord): PaymentRecord[] {
+    return Object.values(this.state.payments)
+      .filter((p) => p.receiverId === receiver.id && p.state === "HELD" && !p.cell)
+      .sort((a, b) => a.heldAtMs! - b.heldAtMs! || (a.paymentHash < b.paymentHash ? -1 : 1));
+  }
+
+  /**
+   * A held payment of a batching receiver. It waits for the batch to be
+   * flushed; the oldest payment that can still go on chain decides when, and
+   * builds the cell for all of them.
+   */
+  private async stepHeldBatching(payment: PaymentRecord, receiver: ReceiverRecord, pathAOpen: boolean) {
+    const c = this.config;
+    const policy = c.batch!;
+    const now = BigInt(Date.now());
+    if (!this.claimWindowOpen(payment, now)) {
+      // Too late for a claim cell, alone or with others.
+      if (!pathAOpen) {
+        await c.fiber.cancelInvoice(payment.paymentHash);
+        this.move(payment, "FAILED", "neither path is available; incoming TLC returned");
+      }
+      return;
+    }
+    // Everything that could share a cell with this payment right now. A
+    // payment some other caller is working on (path A) is left alone.
+    const ready = this.heldForBatch(receiver).filter(
+      (p) =>
+        this.claimWindowOpen(p, now) &&
+        (p === payment || !this.busy.has(p.paymentHash)) &&
+        (!receiver.nodePubkey || now - BigInt(p.heldAtMs!) >= c.tWakeMs),
+    );
+    if (ready[0] !== payment) {
+      return; // the oldest one drives the batch
+    }
+    const members = ready.slice(0, policy.maxCount);
+    const total = members.reduce((sum, p) => sum + BigInt(p.amount), 0n);
+    const receiverCapacity = applyFee(total, c.feePathB);
+    const due =
+      receiver.flushRequested ||
+      members.length >= policy.maxCount ||
+      (policy.flushAmount !== undefined && receiverCapacity >= policy.flushAmount) ||
+      now - BigInt(payment.heldAtMs!) >= policy.maxWaitMs ||
+      members.some((p) => !this.claimWindowOpen(p, now, policy.claimWindowMs));
+    if (!due) {
+      return;
+    }
+    const receiverLock = ccc.Script.from(receiver.lock);
+    if (
+      receiverCapacity < minimalCapacity(receiverLock) ||
+      receiverCapacity < (c.minPathBAmount ?? 0n)
+    ) {
+      // More payments may still arrive. Each member is returned on its own
+      // when its claim window closes.
+      const note = "waiting: the batch is below the smallest amount that can be paid on chain";
+      if (payment.note !== note) {
+        this.move(payment, "HELD", note);
+      }
+      return;
+    }
+
+    // From here until the cell is on record nobody else may touch a member.
+    const others = members.filter((p) => p !== payment);
+    for (const p of others) {
+      this.busy.add(p.paymentHash);
+    }
+    try {
+      for (const p of others) {
+        // Never pay out against a payment the node is no longer holding.
+        if ((await c.fiber.invoiceStatus(p.paymentHash)) !== "Received") {
+          return; // its own step deals with it; the batch forms again without it
+        }
+      }
+      const { capacity } = ckbClaimCellCapacity(receiverCapacity, this.refundLock);
+      const over =
+        this.overExposure(receiver.id, capacity, this.shares(members, capacity)) ??
+        (await this.unhealthy());
+      if (over) {
+        if (payment.note !== over) {
+          this.move(payment, "HELD", over);
+        }
+        return;
+      }
+      const tClaimMs =
+        members.reduce((min, p) => (BigInt(p.eInMs!) < min ? BigInt(p.eInMs!) : min), BigInt(payment.eInMs!)) -
+        c.deltaSettleMs;
+      await this.createClaimCell(members, receiver, receiverLock, receiverCapacity, tClaimMs);
+    } finally {
+      for (const p of others) {
+        this.busy.delete(p.paymentHash);
+      }
+    }
+  }
+
+  /** Splits a batch cell's capacity over its payments, in proportion to their amounts. */
+  private shares(members: PaymentRecord[], capacity: bigint) {
+    const total = members.reduce((sum, p) => sum + BigInt(p.amount), 0n);
+    const shares = members.map((p) => ({
+      peer: p.upstreamPeer,
+      share: (capacity * BigInt(p.amount)) / total,
+    }));
+    shares[0].share += capacity - shares.reduce((sum, s) => sum + s.share, 0n);
+    return shares;
+  }
+
+  /**
+   * Opens one claim cell that pays `receiverCapacity` for `members`: an
+   * ordinary cell for one payment, a batch cell for several. `tClaimMs` must
+   * not be later than E_in − Δ_settle of any member.
+   */
   private async createClaimCell(
-    payment: PaymentRecord,
+    members: PaymentRecord[],
     receiver: ReceiverRecord,
     receiverLock: ccc.Script,
     receiverCapacity: bigint,
     tClaimMs: bigint,
   ) {
     const c = this.config;
+    const batch = members.length > 1 ? members.map((p) => p.paymentHash) : undefined;
     const expirySeconds =
       c.testClaimExpirySeconds !== undefined
         ? BigInt(Math.floor(Date.now() / 1000)) + c.testClaimExpirySeconds
         : tClaimMs / 1000n;
     const args: ClaimArgs = {
       hashAlgorithm: receiver.hashAlgorithm,
-      paymentHash: payment.paymentHash,
+      batch: !!batch,
+      paymentHash: batch ? batchCommitment(receiver.hashAlgorithm, batch) : members[0].paymentHash,
       receiverLockHash: lockHash20(receiverLock),
       refundLockHash: lockHash20(this.refundLock),
       expirySeconds,
@@ -718,21 +907,35 @@ export class AsyncReceiveLsp {
     await tx.completeFeeBy(c.signer, 1000n);
     const signed = await c.signer.signTransaction(tx);
     const txHash = signed.hash();
-    payment.cell = {
-      txHash,
-      index: 0,
-      args: encodeClaimArgs(args),
-      capacity: capacity.toString(),
-      receiverCapacity: receiverCapacity.toString(),
-      change: change.toString(),
-      expirySeconds: expirySeconds.toString(),
-      signedTx: ccc.hexFrom(signed.toBytes()),
-    };
-    // Written down before it is sent. From here on path A is closed for this
-    // hash, and a restart sends this same transaction again rather than
-    // building another one.
-    this.move(payment, "CELL_PENDING", `claim cell ${txHash}`);
-    await this.broadcastClaimCell(payment.cell);
+    const shares = batch && this.shares(members, capacity);
+    const atMs = Date.now();
+    const note = batch ? `claim cell ${txHash}, batch of ${batch.length}` : `claim cell ${txHash}`;
+    members.forEach((payment, i) => {
+      payment.cell = {
+        txHash,
+        index: 0,
+        args: encodeClaimArgs(args),
+        capacity: capacity.toString(),
+        receiverCapacity: receiverCapacity.toString(),
+        change: change.toString(),
+        expirySeconds: expirySeconds.toString(),
+        signedTx: ccc.hexFrom(signed.toBytes()),
+        batch,
+        share: shares?.[i].share.toString(),
+      };
+      payment.state = "CELL_PENDING";
+      payment.note = note;
+      payment.history.push({ atMs, state: "CELL_PENDING", note });
+    });
+    receiver.flushRequested = undefined;
+    // Written down before it is sent, and for every member in one write. From
+    // here on path A is closed for these hashes, and a restart sends this same
+    // transaction again rather than building another one.
+    this.persist();
+    for (const payment of members) {
+      this.log(`${payment.paymentHash.slice(0, 10)}… → CELL_PENDING (${note})`);
+    }
+    await this.broadcastClaimCell(members[0].cell!);
   }
 
   private async broadcastClaimCell(cell: CellRecord) {
@@ -786,26 +989,42 @@ export class AsyncReceiveLsp {
     );
   }
 
+  /** What one payment accounts for: its cell, or its part of a batch cell. */
+  private static committed(payment: PaymentRecord): bigint {
+    return BigInt(payment.cell!.share ?? payment.cell!.capacity);
+  }
+
+  /** How many claim cells these payments are in; a batch counts once. */
+  private static cellCount(payments: PaymentRecord[]): number {
+    return new Set(payments.map((p) => `${p.cell!.txHash}#${p.cell!.index}`)).size;
+  }
+
   /** CKB currently committed to claim cells, in total or for one receiver. */
   exposure(receiverId?: string): bigint {
     return this.exposed((p) => receiverId === undefined || p.receiverId === receiverId).reduce(
-      (sum, p) => sum + BigInt(p.cell!.capacity),
+      (sum, p) => sum + AsyncReceiveLsp.committed(p),
       0n,
     );
   }
 
   /** CKB committed to claim cells for payments that came in through one peer. */
   exposureThroughPeer(peer: string): bigint {
-    return this.exposed((p) => p.upstreamPeer === peer).reduce(
-      (sum, p) => sum + BigInt(p.cell!.capacity),
+    return this.exposed((p) => (p.upstreamPeer ?? "") === peer).reduce(
+      (sum, p) => sum + AsyncReceiveLsp.committed(p),
       0n,
     );
   }
 
-  /** Why a new claim cell of `capacity` for `payment` must wait, if it must. */
-  private overExposure(payment: PaymentRecord, capacity: bigint): string | undefined {
+  /**
+   * Why a new claim cell of `capacity` for this receiver must wait, if it
+   * must. `parts` says how much of it is for payments from which peer.
+   */
+  private overExposure(
+    receiverId: string,
+    capacity: bigint,
+    parts: { peer?: string; share: bigint }[],
+  ): string | undefined {
     const c = this.config;
-    const receiverId = payment.receiverId;
     if (c.maxExposure !== undefined && this.exposure() + capacity > c.maxExposure) {
       return "waiting: claim cells are at the LSP's total limit";
     }
@@ -817,17 +1036,23 @@ export class AsyncReceiveLsp {
     }
     if (c.maxExposurePerPeer !== undefined) {
       // A payment whose peer is unknown counts against one shared allowance.
-      const peer = payment.upstreamPeer ?? "";
-      if (this.exposureThroughPeer(peer) + capacity > c.maxExposurePerPeer) {
-        return "waiting: claim cells are at the limit for the peer this payment came through";
+      const perPeer = new Map<string, bigint>();
+      for (const part of parts) {
+        perPeer.set(part.peer ?? "", (perPeer.get(part.peer ?? "") ?? 0n) + part.share);
+      }
+      for (const [peer, share] of perPeer) {
+        if (this.exposureThroughPeer(peer) + share > c.maxExposurePerPeer) {
+          return "waiting: claim cells are at the limit for the peer this payment came through";
+        }
       }
     }
-    if (c.maxCells !== undefined && this.exposed().length >= c.maxCells) {
+    if (c.maxCells !== undefined && AsyncReceiveLsp.cellCount(this.exposed()) >= c.maxCells) {
       return "waiting: the LSP has as many claim cells open as it allows";
     }
     if (
       c.maxCellsPerReceiver !== undefined &&
-      this.exposed((p) => p.receiverId === receiverId).length >= c.maxCellsPerReceiver
+      AsyncReceiveLsp.cellCount(this.exposed((p) => p.receiverId === receiverId)) >=
+        c.maxCellsPerReceiver
     ) {
       return "waiting: this receiver has as many claim cells open as allowed";
     }
@@ -865,14 +1090,20 @@ export class AsyncReceiveLsp {
       capacity: BigInt(cell.capacity),
     });
     try {
-      payment.refundTxHash = await c.client.sendTransaction(refund);
-      this.move(payment, "REFUNDING", `refund ${payment.refundTxHash}`);
+      await c.client.sendTransaction(refund);
     } catch (err) {
+      const message = String((err as Error).message);
       // "Immature" until the chain's median time passes the expiry: retry.
-      if (!/Immature/i.test(String((err as Error).message))) {
+      if (/Immature/i.test(message)) {
+        return;
+      }
+      // Another payment of the same batch has already sent this refund.
+      if (!/Duplicated|already (exists|known)/i.test(message)) {
         throw err;
       }
     }
+    payment.refundTxHash = refund.hash();
+    this.move(payment, "REFUNDING", `refund ${payment.refundTxHash}`);
   }
 
   /** The claim cell is gone: find out whether it was claimed or refunded. */
@@ -901,12 +1132,25 @@ export class AsyncReceiveLsp {
       if (how === undefined) {
         continue; // spends some other cell with the same lock
       }
-      if (how.preimage && hashPreimage(receiver.hashAlgorithm, how.preimage) === payment.paymentHash) {
-        payment.preimage = how.preimage;
-        this.move(payment, "CLAIMED", `claimed in ${entry.txHash}`);
-      } else {
+      if (how.preimages.length === 0) {
         await this.failAfterRefund(payment, entry.txHash, spending.blockNumber);
+        return;
       }
+      // A claim. In a batch cell this payment's preimage is at its place in
+      // the batch's order.
+      const position = cell.batch ? cell.batch.indexOf(payment.paymentHash) : 0;
+      const preimage = how.preimages[position];
+      if (
+        how.preimages.length !== (cell.batch?.length ?? 1) ||
+        !preimage ||
+        hashPreimage(receiver.hashAlgorithm, preimage) !== payment.paymentHash
+      ) {
+        // The script cannot have accepted this. Do not guess: releasing the
+        // payment here would lose it if the receiver was in fact paid.
+        throw new Error(`claim ${entry.txHash} does not reveal this payment's preimage`);
+      }
+      payment.preimage = preimage;
+      this.move(payment, "CLAIMED", `claimed in ${entry.txHash}`);
       return;
     }
     // Spent but not indexed yet: look again on the next tick.

@@ -28,6 +28,7 @@ const DIST = resolve(HERE, "../dist-e2e");
 const DEPLOYMENT_PATH = resolve(HERE, "../../e2e/deployment.testnet.json");
 const REPORT_PATH = resolve(HERE, "../e2e-report.json");
 const SCREENSHOT_PATH = resolve(HERE, "../../docs/receive-page.png");
+const BATCH_SCREENSHOT_PATH = resolve(HERE, "../../docs/receive-page-batch.png");
 const EXPLORER = "https://testnet.explorer.nervos.org/transaction/";
 const LSP_PORT = 18300;
 const APP_PORT = 18400;
@@ -81,6 +82,7 @@ async function main() {
     wMinMs: 6n * HOUR,
     deltaMarginMs: 1n * HOUR,
     minConfirmations: 4,
+    batch: { maxWaitMs: 6n * HOUR, maxCount: 3, claimWindowMs: 8n * HOUR },
     invoiceExpirySeconds: 3600n,
     wake: async () => {},
     log: (message) => log(`lsp: ${message}`),
@@ -204,6 +206,81 @@ async function main() {
   check("a second device recovers the same pay link", link2 === link, link2);
   await page2.waitForSelector(`.pay[data-hash="${paymentHash}"][data-status="Received"]`, { timeout: 60_000 });
   check("a second device shows the received payment", true, "history restored from the wallet alone");
+
+  // ------------------------------------------------------------- batching
+  // Another brand-new wallet, on a page built to collect small payments
+  // together. Three payments of 30 CKB: none could be paid on chain alone.
+  const batchKey = ccc.hexFrom(randomBytes(32));
+  const batchLock = (await new ccc.SignerCkbPrivateKey(client, batchKey).getRecommendedAddressObj()).script;
+  const batchBalance = async () => {
+    let total = 0n;
+    for await (const cell of client.findCellsByLock(batchLock, null, true)) {
+      total += cell.cellOutput.capacity;
+    }
+    return total;
+  };
+  const third = await browser.newContext({ viewport: { width: 760, height: 900 }, deviceScaleFactor: 2 });
+  const batchPage = await third.newPage();
+  batchPage.on("pageerror", (err) => pageErrors.push(String(err)));
+  await batchPage.goto(receiveUrl.replace(receiverKey, batchKey) + "&batch=1");
+  await batchPage.waitForSelector("#pay-link", { timeout: 60_000 });
+  const batchLink = (await batchPage.textContent("#pay-link"))!.trim();
+  const payFromLink = async (ckb: string) => {
+    const pay = await third.newPage();
+    await pay.goto(batchLink);
+    await pay.fill("#amount", ckb);
+    await pay.click("#get-invoice");
+    await pay.waitForSelector("#invoice", { timeout: 30_000 });
+    const batchInvoice = (await pay.textContent("#invoice"))!.trim();
+    await pay.close();
+    return (await nodes.payer.rpc.sendPayment({ invoice: batchInvoice })).payment_hash as Hex;
+  };
+  const statuses = async (hashes: Hex[]) =>
+    Promise.all(hashes.map(async (hash) => {
+      const found = batchPage.locator(`.pay[data-hash="${hash}"]`);
+      return (await found.count()) ? await found.getAttribute("data-status") : null;
+    }));
+  const batchHashes = [await payFromLink("30"), await payFromLink("30")];
+  await waitFor("the page to show both payments as arrived", async () => (await statuses(batchHashes)).every((st) => st === "Arrived"), 180_000, 2000);
+  await batchPage.waitForTimeout(15_000);
+  check(
+    "batching page: two small payments wait to be collected together",
+    (await statuses(batchHashes)).every((st) => st === "Arrived") && batchHashes.every((hash) => !lsp.getPayment(hash)!.cell) && (await batchPage.isVisible("#collect-now")),
+    `page shows ${(await statuses(batchHashes)).join(", ")}; no claim cell; "Collect now" offered`,
+  );
+  batchHashes.push(await payFromLink("30"));
+  const batchSeen: string[] = [];
+  await waitFor(
+    "the batching page to show all three payments as received",
+    async () => {
+      const now = (await statuses(batchHashes)).join("/");
+      if (batchSeen.at(-1) !== now) {
+        batchSeen.push(now);
+        log(`batching page: ${now}`);
+      }
+      return now === "Received/Received/Received";
+    },
+    15 * 60_000,
+    2000,
+  );
+  const batchRecords = batchHashes.map((hash) => lsp.getPayment(hash)!);
+  const batchClaimTx = (batchRecords[0].history.find((entry) => entry.state === "CLAIMED")?.note ?? "").match(/0x[0-9a-f]{64}/)?.[0];
+  check(
+    "batching page: the third payment was collected with the first two, in one cell and one claim",
+    batchRecords.every((r) => r.cell?.txHash === batchRecords[0].cell?.txHash && r.cell?.batch?.length === 3 && (r.history.find((entry) => entry.state === "CLAIMED")?.note ?? "").includes(batchClaimTx ?? "?")),
+    batchClaimTx ? EXPLORER + batchClaimTx : "claim not found",
+  );
+  const batchExpected = 90n * CKB - 1n * CKB - (90n * CKB) / 1000n;
+  const batchGot = await waitFor("batching receiver balance on L1", async () => ((await batchBalance()) > 0n ? await batchBalance() : undefined), 120_000);
+  check("batching page: three 30 CKB payments are in the receiver's address as one cell", batchGot === batchExpected, `${ccc.fixedPointToString(batchGot)} CKB`);
+  const batchPaid = await Promise.all(batchHashes.map((hash) => waitFor("payer payment to finish", async () => {
+    const p = await nodes.payer.rpc.getPayment(hash);
+    return p.status === "Success" || p.status === "Failed" ? p : undefined;
+  }, 180_000)));
+  check("batching page: all three of the payer's payments succeeded", batchPaid.every((p) => p.status === "Success" && !!p.payment_preimage && hashPreimage("ckb_hash", p.payment_preimage) === p.payment_hash), `status ${batchPaid.map((p) => p.status).join(", ")}`);
+  await batchPage.waitForTimeout(1500);
+  await batchPage.screenshot({ path: BATCH_SCREENSHOT_PATH, fullPage: true });
+
   check("no script errors on the page", pageErrors.length === 0, pageErrors.join("; ") || "none");
 
   clearInterval(ticker);
@@ -217,6 +294,8 @@ async function main() {
         claimLock: deployment,
         claimTransaction: claimTx ? EXPLORER + claimTx : undefined,
         whatTheReceiverSaw: seen,
+        batchClaimTransaction: batchClaimTx ? EXPLORER + batchClaimTx : undefined,
+        whatTheBatchingReceiverSaw: batchSeen,
         passed: checks.length - failed.length,
         failed: failed.length,
         checks,

@@ -23,6 +23,7 @@ import { ccc } from "@ckb-ccc/core";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import {
+  batchCommitment,
   buildRefundTx,
   type ClaimArgs,
   decodeClaimArgs,
@@ -164,9 +165,20 @@ export async function findClaims(params: {
       if (mine && !mine.has(args.refundLockHash)) {
         continue;
       }
-      const preimage = spendOfClaimCell(spending.transaction, input.previousOutput)?.preimage;
-      if (preimage && hashPreimage(args.hashAlgorithm, preimage) === args.paymentHash) {
-        claims.push({ paymentHash: args.paymentHash, preimage, txHash: entry.txHash, blockNumber: entry.blockNumber });
+      const preimages = spendOfClaimCell(spending.transaction, input.previousOutput)?.preimages ?? [];
+      if (preimages.length === 0) {
+        continue; // a refund
+      }
+      // A batch cell names only the commitment, but its claim reveals every
+      // preimage, and each one's hash is the payment hash it settles.
+      const hashes = preimages.map((preimage) => hashPreimage(args.hashAlgorithm, preimage));
+      const matches = args.batch
+        ? batchCommitment(args.hashAlgorithm, hashes) === args.paymentHash
+        : preimages.length === 1 && hashes[0] === args.paymentHash;
+      if (matches) {
+        preimages.forEach((preimage, i) =>
+          claims.push({ paymentHash: hashes[i], preimage, txHash: entry.txHash, blockNumber: entry.blockNumber }),
+        );
       }
     }
   }

@@ -45,6 +45,7 @@ export function createLspServer(lsp: AsyncReceiveLsp): Server {
         hashAlgorithm: p.hash_algorithm,
         hashes: p.hashes,
         authHash: p.auth_hash,
+        batching: p.batching === true,
       }),
     lsp_async_add_hashes: (p, token) => lsp.addHashes(p.receiver_id, token, p.hashes),
     lsp_async_request_invoice: (p) =>
@@ -54,6 +55,7 @@ export function createLspServer(lsp: AsyncReceiveLsp): Server {
         description: p.description,
       }),
     lsp_async_list_pending: (p, token) => lsp.listPending(p.receiver_id, token),
+    lsp_async_flush: (p, token) => lsp.flush(p.receiver_id, token),
     lsp_async_list_payments: (p, token) => lsp.listPayments(p.receiver_id, token),
     lsp_async_receive: (p, token) =>
       lsp.receive(p.receiver_id, token, p.payment_hash as Hex, p.invoice),

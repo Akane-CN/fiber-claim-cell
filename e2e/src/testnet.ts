@@ -57,6 +57,8 @@ function hash20(script: ccc.Script): Uint8Array {
 
 function claimArgs(params: {
   sha256: boolean;
+  /** A batch cell: `paymentHash` is the commitment to the batch's hashes. */
+  batch?: boolean;
   paymentHash: ccc.Hex;
   receiver: ccc.Script;
   refund: ccc.Script;
@@ -65,7 +67,7 @@ function claimArgs(params: {
 }): ccc.Hex {
   return ccc.hexFrom(
     ccc.bytesConcat(
-      [params.sha256 ? 1 : 0],
+      [(params.sha256 ? 1 : 0) | (params.batch ? 2 : 0)],
       params.paymentHash,
       hash20(params.receiver),
       hash20(params.refund),
@@ -162,6 +164,19 @@ async function main() {
     refund: ccc.hexFrom(randomBytes(32)),
     udt: ccc.hexFrom(randomBytes(32)),
   };
+  // Batches: the cell commits to hash(H_1 ‖ … ‖ H_n) and the claim reveals
+  // every preimage, in order.
+  const fresh = (count: number) => Array.from({ length: count }, () => ccc.hexFrom(randomBytes(32)));
+  const batches = {
+    ckb: fresh(3),
+    sha: fresh(2),
+    refund: fresh(3),
+    udt: fresh(4),
+    big: fresh(50),
+  };
+  const join = (parts: ccc.BytesLike[]) => ccc.hexFrom(ccc.bytesConcat(...parts));
+  const commit = (hash: (data: ccc.BytesLike) => ccc.Hex, preimages: ccc.Hex[]) =>
+    hash(join(preimages.map((p) => hash(p))));
   const cells = {
     // A: CKB payment, ckb_hash, 100 CKB to the receiver, 61 CKB change.
     ckb: {
@@ -211,6 +226,71 @@ async function main() {
       }),
       capacity: 211n * CKB + FEE_RESERVE,
     },
+    // E: batch of 3, CKB, ckb_hash, 100 CKB to the receiver, 61 CKB change.
+    batchCkb: {
+      args: claimArgs({
+        sha256: false,
+        batch: true,
+        paymentHash: commit(ccc.hashCkb, batches.ckb),
+        receiver: receiverLock,
+        refund: lspLock,
+        expirySeconds: farExpiry,
+        receiverCapacity: 100n * CKB,
+      }),
+      capacity: 161n * CKB + FEE_RESERVE,
+    },
+    // F: batch of 2, sha256, no change output.
+    batchSha: {
+      args: claimArgs({
+        sha256: true,
+        batch: true,
+        paymentHash: commit(sha256, batches.sha),
+        receiver: receiverLock,
+        refund: lspLock,
+        expirySeconds: farExpiry,
+        receiverCapacity: 130n * CKB,
+      }),
+      capacity: 130n * CKB + FEE_RESERVE,
+    },
+    // H: batch of 3, never claimed; refunded after expiry.
+    batchRefund: {
+      args: claimArgs({
+        sha256: false,
+        batch: true,
+        paymentHash: commit(ccc.hashCkb, batches.refund),
+        receiver: receiverLock,
+        refund: lspLock,
+        expirySeconds: nearExpiry,
+        receiverCapacity: 100n * CKB,
+      }),
+      capacity: 161n * CKB + FEE_RESERVE,
+    },
+    // G: batch of 4, xUDT.
+    batchUdt: {
+      args: claimArgs({
+        sha256: false,
+        batch: true,
+        paymentHash: commit(ccc.hashCkb, batches.udt),
+        receiver: receiverLock,
+        refund: lspLock,
+        expirySeconds: farExpiry,
+        receiverCapacity: 142n * CKB,
+      }),
+      capacity: 211n * CKB + FEE_RESERVE,
+    },
+    // I: batch of 50.
+    batchBig: {
+      args: claimArgs({
+        sha256: false,
+        batch: true,
+        paymentHash: commit(ccc.hashCkb, batches.big),
+        receiver: receiverLock,
+        refund: lspLock,
+        expirySeconds: farExpiry,
+        receiverCapacity: 130n * CKB,
+      }),
+      capacity: 130n * CKB + FEE_RESERVE,
+    },
   };
 
   const createTx = ccc.Transaction.from({
@@ -219,8 +299,13 @@ async function main() {
       { lock: claimLock(cells.sha.args), capacity: cells.sha.capacity },
       { lock: claimLock(cells.refund.args), capacity: cells.refund.capacity },
       { lock: claimLock(cells.udt.args), type: udtType, capacity: cells.udt.capacity },
+      { lock: claimLock(cells.batchCkb.args), capacity: cells.batchCkb.capacity },
+      { lock: claimLock(cells.batchSha.args), capacity: cells.batchSha.capacity },
+      { lock: claimLock(cells.batchRefund.args), capacity: cells.batchRefund.capacity },
+      { lock: claimLock(cells.batchUdt.args), type: udtType, capacity: cells.batchUdt.capacity },
+      { lock: claimLock(cells.batchBig.args), capacity: cells.batchBig.capacity },
     ],
-    outputsData: ["0x", "0x", "0x", udtData(UDT_AMOUNT)],
+    outputsData: ["0x", "0x", "0x", udtData(UDT_AMOUNT), "0x", "0x", "0x", udtData(UDT_AMOUNT), "0x"],
   });
   await createTx.addCellDepsOfKnownScripts(client, ccc.KnownScript.XUdt);
   const createHashHex = await signAndSend(createTx, "create claim cells");
@@ -421,6 +506,12 @@ async function main() {
       merged.witnesses.push(ccc.hexFrom(ccc.WitnessArgs.from({ lock: preimages.sha }).toBytes()));
       await expectRejected(s, "a second input sharing the payout output", merged, /error code 12\b/);
     }
+    await expectRejected(
+      s,
+      "two preimages on a cell that is not a batch cell",
+      spend({ index: 0, preimage: join([preimages.ckb, preimages.sha]), outputs: good }),
+      /error code 13\b/,
+    );
     // The claim itself: one input, no signature, no CKB from the receiver.
     const txHash = await expectAccepted(
       s,
@@ -577,6 +668,180 @@ async function main() {
       spend({
         index: 2,
         preimage: preimages.refund,
+        outputs: [
+          { lock: receiverLock, capacity: 100n * CKB },
+          { lock: lspLock, capacity: 61n * CKB },
+        ],
+      }),
+      /Unknown|Dead|Resolve/i,
+    );
+  }
+
+  // ------------------------------------------------- E: batch, CKB, ckb_hash
+  {
+    const s = "E: batch claim of 3 payments (ckb_hash, change to LSP)";
+    const all = batches.ckb;
+    const good = [
+      { lock: receiverLock, capacity: 100n * CKB },
+      { lock: lspLock, capacity: 61n * CKB },
+    ];
+    const attempt = (lock: ccc.Hex, outputs = good) => spend({ index: 4, preimage: lock, outputs });
+    await expectRejected(s, "one preimage missing", attempt(join(all.slice(0, 2))), /error code 20\b/);
+    await expectRejected(s, "only the first preimage", attempt(all[0]), /error code 20\b/);
+    await expectRejected(s, "preimages in another order", attempt(join([all[1], all[0], all[2]])), /error code 20\b/);
+    await expectRejected(s, "one preimage wrong", attempt(join([all[0], all[1], ccc.hexFrom(randomBytes(32))])), /error code 20\b/);
+    await expectRejected(s, "one preimage too many", attempt(join([...all, ccc.hexFrom(randomBytes(32))])), /error code 20\b/);
+    await expectRejected(
+      s,
+      "the payment hashes in place of their preimages",
+      attempt(join(all.map((p) => ccc.hashCkb(p)))),
+      /error code 20\b/,
+    );
+    await expectRejected(s, "a lock field that is not a whole number of preimages", attempt(ccc.hexFrom(ccc.bytesFrom(join(all)).slice(0, 95))), /error code 13\b/);
+    await expectRejected(
+      s,
+      "payout to a stranger",
+      attempt(join(all), [{ lock: strangerLock, capacity: 100n * CKB }, good[1]]),
+      /error code 22\b/,
+    );
+    await expectRejected(
+      s,
+      "receiver underpaid by 1 shannon",
+      attempt(join(all), [{ lock: receiverLock, capacity: 100n * CKB - 1n }, good[1]]),
+      /error code 23\b/,
+    );
+    await expectRejected(
+      s,
+      "claimer keeps the LSP's change",
+      attempt(join(all), [{ lock: receiverLock, capacity: 161n * CKB }]),
+      /error code 25\b/,
+    );
+    {
+      // Two batch cells in one transaction, sharing the payout output.
+      const merged = attempt(join(all), [...good, { lock: strangerLock, capacity: 130n * CKB }]);
+      merged.inputs.push(ccc.CellInput.from({ previousOutput: outPoint(5), since: 0n }));
+      merged.witnesses.push(ccc.hexFrom(ccc.WitnessArgs.from({ lock: join(batches.sha) }).toBytes()));
+      await expectRejected(s, "a second batch cell sharing the payout output", merged, /error code 12\b/);
+    }
+    const txHash = await expectAccepted(
+      s,
+      "claim with all 3 preimages, no signature, no extra input",
+      attempt(join(all)),
+    );
+    await expectCell(s, "receiver holds 100 CKB", txHash, 0, receiverLock, 100n * CKB);
+    await expectCell(s, "LSP got 61 CKB change", txHash, 1, lspLock, 61n * CKB);
+  }
+
+  // --------------------------------------------------- F: batch, CKB, sha256
+  {
+    const s = "F: batch claim of 2 payments (sha256, no change output)";
+    const outputs = [{ lock: receiverLock, capacity: 130n * CKB }];
+    await expectRejected(
+      s,
+      "preimages of a batch committed with the other algorithm",
+      spend({ index: 5, preimage: join(batches.ckb.slice(0, 2)), outputs }),
+      /error code 20\b/,
+    );
+    const txHash = await expectAccepted(
+      s,
+      "claim with both preimages",
+      spend({ index: 5, preimage: join(batches.sha), outputs }),
+    );
+    await expectCell(s, "receiver holds 130 CKB", txHash, 0, receiverLock, 130n * CKB);
+  }
+
+  // --------------------------------------------------------- G: batch, xUDT
+  {
+    const s = "G: batch claim of 4 payments (xUDT, LSP fronts capacity)";
+    const good = [
+      { lock: receiverLock, capacity: 142n * CKB, type: udtType, data: udtData(UDT_AMOUNT) },
+      { lock: lspLock, capacity: 69n * CKB },
+    ];
+    await expectRejected(
+      s,
+      "one preimage missing",
+      await withUdtDeps(spend({ index: 7, preimage: join(batches.udt.slice(1)), outputs: good })),
+      /error code 20\b/,
+    );
+    await expectRejected(
+      s,
+      "tokens paid to a stranger",
+      await withUdtDeps(
+        spend({ index: 7, preimage: join(batches.udt), outputs: [{ ...good[0], lock: strangerLock }, good[1]] }),
+      ),
+      /error code 22\b/,
+    );
+    await expectRejected(
+      s,
+      "fewer tokens than the cell holds",
+      await withUdtDeps(
+        spend({ index: 7, preimage: join(batches.udt), outputs: [{ ...good[0], data: udtData(UDT_AMOUNT - 1n) }, good[1]] }),
+      ),
+      /error code 44\b/,
+    );
+    const txHash = await expectAccepted(
+      s,
+      "claim with all 4 preimages",
+      await withUdtDeps(spend({ index: 7, preimage: join(batches.udt), outputs: good })),
+    );
+    await expectCell(s, "receiver holds the tokens on 142 CKB", txHash, 0, receiverLock, 142n * CKB, udtData(UDT_AMOUNT));
+    await expectCell(s, "LSP got 69 CKB change", txHash, 1, lspLock, 69n * CKB);
+  }
+
+  // ------------------------------------------------------- I: batch of 50
+  {
+    const s = "I: batch claim of 50 payments";
+    const outputs = [{ lock: receiverLock, capacity: 130n * CKB }];
+    await expectRejected(
+      s,
+      "49 of the 50 preimages",
+      spend({ index: 8, preimage: join(batches.big.slice(0, 49)), outputs }),
+      /error code 20\b/,
+    );
+    const tx = spend({ index: 8, preimage: join(batches.big), outputs });
+    const txHash = await expectAccepted(s, `claim with all 50 preimages (${tx.toBytes().length}-byte transaction)`, tx);
+    await expectCell(s, "receiver holds 130 CKB", txHash, 0, receiverLock, 130n * CKB);
+  }
+
+  // ------------------------------------------------------- H: batch refund
+  {
+    const s = "H: batch cell refunded after expiry";
+    const since = SINCE_ABSOLUTE_TIMESTAMP | nearExpiry;
+    // The expiry passed while scenario C was waiting for its own cell.
+    await expectRejected(
+      s,
+      "matured refund paid to a stranger",
+      spend({ index: 6, since, outputs: [{ lock: strangerLock, capacity: 161n * CKB }] }),
+      /error code 34\b/,
+    );
+    await expectRejected(
+      s,
+      "matured refund skimming more than FEE_CAP",
+      spend({ index: 6, since, outputs: [{ lock: lspLock, capacity: 160n * CKB }] }),
+      /error code 35\b/,
+    );
+    await expectRejected(
+      s,
+      "refund with a mature since earlier than expiry",
+      spend({
+        index: 6,
+        since: SINCE_ABSOLUTE_TIMESTAMP | (tipSeconds - 3600n),
+        outputs: [{ lock: lspLock, capacity: 161n * CKB }],
+      }),
+      /error code 32\b/,
+    );
+    const txHash = await expectAccepted(
+      s,
+      "refund to the LSP, no signature",
+      spend({ index: 6, since, outputs: [{ lock: lspLock, capacity: 161n * CKB }] }),
+    );
+    await expectCell(s, "LSP holds 161 CKB again", txHash, 0, lspLock, 161n * CKB);
+    await expectRejected(
+      s,
+      "batch claim after the cell was refunded",
+      spend({
+        index: 6,
+        preimage: join(batches.refund),
         outputs: [
           { lock: receiverLock, capacity: 100n * CKB },
           { lock: lspLock, capacity: 61n * CKB },

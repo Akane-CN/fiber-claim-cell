@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ccc } from "../src/ccc.js";
 import {
+  batchCommitment,
   buildClaimTx,
   buildRefundTx,
   CKB,
@@ -22,11 +23,12 @@ import {
   KNOWN_DEPLOYMENTS,
   lockHash20,
   minimalCapacity,
-  preimageFromSpendingTx,
+  preimagesFromSpendingTx,
   SINCE_ABSOLUTE_TIMESTAMP,
   spendOfClaimCell,
 } from "../src/claim.js";
 import { deriveAuth, derivePool, receiveSeedMessage, seedFromSignature } from "../src/receiver.js";
+import { findClaims } from "../src/watch.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const secp = (args: string) =>
@@ -60,12 +62,12 @@ test("a spend is read the way the lock script reads it", () => {
   wrongLastOffset[12] ^= 0xff;
   for (const witness of [canonical, trailing, wrongTotal, wrongLastOffset]) {
     claim.witnesses[0] = ccc.hexFrom(witness);
-    assert.deepEqual(spendOfClaimCell(claim, outPoint), { preimage });
+    assert.deepEqual(spendOfClaimCell(claim, outPoint), { preimages: [preimage] });
   }
   const refundTx = buildRefundTx({ deployment, outPoint, expirySeconds: 1_800_000_000n, refundLock: refund, capacity: 200n * CKB });
-  assert.deepEqual(spendOfClaimCell(refundTx, outPoint), {});
+  assert.deepEqual(spendOfClaimCell(refundTx, outPoint), { preimages: [] });
   refundTx.witnesses[0] = ccc.hexFrom(ccc.WitnessArgs.from({ inputType: "0x1234" }).toBytes());
-  assert.deepEqual(spendOfClaimCell(refundTx, outPoint), {});
+  assert.deepEqual(spendOfClaimCell(refundTx, outPoint), { preimages: [] });
   assert.equal(spendOfClaimCell(claim, { txHash: "0x" + "00".repeat(32), index: 0 }), undefined);
 });
 
@@ -79,9 +81,12 @@ test("claim args round-trip and are 89 bytes", () => {
       expirySeconds: 1_800_000_000n,
       receiverCapacity: 100n * CKB,
     };
-    const encoded = encodeClaimArgs(args);
-    assert.equal(ccc.bytesFrom(encoded).length, 89);
-    assert.deepEqual(decodeClaimArgs(encoded), args);
+    for (const batch of [false, true]) {
+      const encoded = encodeClaimArgs({ ...args, batch });
+      assert.equal(ccc.bytesFrom(encoded).length, 89);
+      assert.deepEqual(decodeClaimArgs(encoded), { ...args, batch });
+    }
+    assert.equal(encodeClaimArgs(args), encodeClaimArgs({ ...args, batch: false }), "a cell is single unless it says batch");
   }
 });
 
@@ -107,7 +112,7 @@ test("decoding rejects malformed args", () => {
   );
   assert.throws(() => decodeClaimArgs(good.slice(0, 88)), /89 bytes/);
   const reserved = Uint8Array.from(good);
-  reserved[0] = 2;
+  reserved[0] = 4;
   assert.throws(() => decodeClaimArgs(reserved), /reserved/);
   const noFlag = Uint8Array.from(good);
   noFlag[80] = 0; // clear the absolute-timestamp marker in the top byte of expiry
@@ -152,7 +157,7 @@ test("the claim transaction pays the receiver, returns change, and carries the p
   assert.equal(tx.outputs[0].capacity, 100n * CKB);
   assert.ok(tx.outputs[1].lock.eq(refund));
   assert.equal(tx.outputs[1].capacity, 61n * CKB);
-  assert.equal(preimageFromSpendingTx(tx, outPoint), preimage);
+  assert.deepEqual(preimagesFromSpendingTx(tx, outPoint), [preimage]);
 
   const noChange = buildClaimTx({ deployment, outPoint, preimage, receiverLock: receiver, refundLock: refund, receiverCapacity: 200n * CKB, change: 0n });
   assert.equal(noChange.outputs.length, 1);
@@ -164,8 +169,8 @@ test("the refund transaction is time-locked and reveals no preimage", () => {
   assert.equal(tx.inputs[0].since, SINCE_ABSOLUTE_TIMESTAMP | 1_800_000_000n);
   assert.ok(tx.outputs[0].lock.eq(refund));
   assert.ok(tx.outputs[0].capacity >= 161n * CKB + FEE_RESERVE - FEE_CAP, "must satisfy the script's refund minimum");
-  assert.equal(preimageFromSpendingTx(tx, outPoint), undefined);
-  assert.throws(() => preimageFromSpendingTx(tx, { txHash: "0x" + "00".repeat(32), index: 0 }), /does not spend/);
+  assert.deepEqual(preimagesFromSpendingTx(tx, outPoint), []);
+  assert.throws(() => preimagesFromSpendingTx(tx, { txHash: "0x" + "00".repeat(32), index: 0 }), /does not spend/);
 });
 
 test("secrets derived from a signature are stable, distinct, and bound to the address", () => {
@@ -191,4 +196,68 @@ test("secrets derived from a signature are stable, distinct, and bound to the ad
 
   assert.notEqual(receiveSeedMessage(receiver), receiveSeedMessage(refund));
   assert.ok(receiveSeedMessage(receiver).includes(receiver.hash()));
+});
+
+// --------------------------------------------------------------------- batch
+
+const batchPreimages = [1, 2, 3].map((n) => ("0x" + n.toString(16).padStart(2, "0").repeat(32)) as ccc.Hex);
+
+test("the batch commitment is the hash of the payment hashes in order", () => {
+  for (const algorithm of ["ckb_hash", "sha256"] as const) {
+    const hashes = batchPreimages.map((p) => hashPreimage(algorithm, p));
+    const commitment = batchCommitment(algorithm, hashes);
+    assert.equal(commitment, hashPreimage(algorithm, ccc.bytesConcat(...hashes)));
+    assert.notEqual(commitment, batchCommitment(algorithm, [hashes[1], hashes[0], hashes[2]]), "order matters");
+    assert.notEqual(commitment, batchCommitment(algorithm, hashes.slice(0, 2)));
+    assert.notEqual(batchCommitment(algorithm, [hashes[0]]), hashes[0], "a batch of one is not a single cell");
+  }
+  assert.throws(() => batchCommitment("ckb_hash", []), /at least one/);
+});
+
+test("a batch claim carries every preimage in order and is read back the same way", () => {
+  const outPoint = { txHash: "0x" + "ee".repeat(32), index: 0 };
+  const tx = buildClaimTx({ deployment, outPoint, preimage: batchPreimages, receiverLock: receiver, refundLock: refund, receiverCapacity: 200n * CKB, change: 0n });
+  const witness = ccc.WitnessArgs.fromBytes(tx.witnesses[0]);
+  assert.equal(witness.lock, ccc.hexFrom(ccc.bytesConcat(...batchPreimages)));
+  assert.deepEqual(preimagesFromSpendingTx(tx, outPoint), batchPreimages);
+  // Trailing bytes the script never reads do not change what is read.
+  tx.witnesses[0] = ccc.hexFrom(Uint8Array.from([...ccc.bytesFrom(tx.witnesses[0]), 9, 9]));
+  assert.deepEqual(preimagesFromSpendingTx(tx, outPoint), batchPreimages);
+  // A lock field that is not a whole number of preimages is not a claim the
+  // script accepts, and yields nothing.
+  tx.witnesses[0] = ccc.hexFrom(ccc.WitnessArgs.from({ lock: "0x" + "01".repeat(40) }).toBytes());
+  assert.deepEqual(preimagesFromSpendingTx(tx, outPoint), []);
+  // Nor is one whose length field claims more bytes than the witness has.
+  const short = ccc.bytesFrom(ccc.WitnessArgs.from({ lock: ccc.hexFrom(ccc.bytesConcat(...batchPreimages)) }).toBytes());
+  tx.witnesses[0] = ccc.hexFrom(short.slice(0, short.length - 1));
+  assert.deepEqual(preimagesFromSpendingTx(tx, outPoint), []);
+});
+
+test("the relay recovers each payment's hash and preimage from a batch claim", async () => {
+  const hashes = batchPreimages.map((p) => hashPreimage("ckb_hash", p));
+  const cellArgs = (paymentHash: ccc.Hex, batch: boolean) =>
+    encodeClaimArgs({ hashAlgorithm: "ckb_hash", batch, paymentHash, receiverLockHash: lockHash20(receiver), refundLockHash: lockHash20(refund), expirySeconds: 1_800_000_000n, receiverCapacity: 200n * CKB });
+  const claimOf = (index: number, preimage: ccc.Hex | ccc.Hex[]) =>
+    buildClaimTx({ deployment, outPoint: { txHash: "0x" + "ee".repeat(32), index }, preimage, receiverLock: receiver, refundLock: refund, receiverCapacity: 200n * CKB, change: 0n });
+  // Cell 0: a batch of three. Cell 1: a batch cell whose claim reveals
+  // preimages that do not add up to its commitment (cannot happen on chain;
+  // the relay must still not pass them on). Cell 2: a single cell.
+  const cells = [cellArgs(batchCommitment("ckb_hash", hashes), true), cellArgs(batchCommitment("ckb_hash", hashes), true), cellArgs(hashes[0], false)];
+  const txs = [claimOf(0, batchPreimages), claimOf(1, batchPreimages.slice(0, 2)), claimOf(2, batchPreimages[0])];
+  const client = {
+    findTransactions: async function* () {
+      for (let i = 0; i < txs.length; i++) {
+        yield { txHash: txs[i].hash(), blockNumber: 10n, isInput: true };
+      }
+    },
+    getTransaction: async (txHash: string) => ({ transaction: txs.find((t) => t.hash() === txHash)! }),
+    getCell: async (outPoint: ccc.OutPoint) => ({
+      cellOutput: { lock: ccc.Script.from({ codeHash: deployment.codeHash, hashType: "data2", args: cells[Number(outPoint.index)] }) },
+    }),
+  } as unknown as ccc.Client;
+  const claims = await findClaims({ client, deployment });
+  assert.deepEqual(
+    claims.map((c) => [c.paymentHash, c.preimage]),
+    [...hashes.map((h, i) => [h, batchPreimages[i]]), [hashes[0], batchPreimages[0]]],
+  );
 });
