@@ -139,8 +139,10 @@ export async function findClaims(params: {
     },
     "desc",
   )) {
+    // A prefix search returns entries ordered by lock args first and block
+    // second, so an old entry says nothing about the ones after it.
     if (params.fromBlock !== undefined && entry.blockNumber < params.fromBlock) {
-      break;
+      continue;
     }
     if (!("isInput" in entry) || !entry.isInput || seen.has(entry.txHash)) {
       continue;

@@ -652,13 +652,15 @@ async function main() {
     const pool = createHashPool(2, "ckb_hash");
     const batchConfig: LspConfig = { ...lspConfig, testClaimExpirySeconds: undefined };
 
-    // First life: the node connection drops exactly when the cell is sent.
-    let dropSends = 1;
+    // First life: the node connection is gone from the moment the cell is
+    // sent. Every payment of the batch then tries to send it again on its own
+    // step, and none gets through.
+    let dropped = 0;
     const flaky = new Proxy(client, {
       get(target, prop, self) {
-        if (prop === "sendTransaction" && dropSends > 0) {
+        if (prop === "sendTransaction") {
           return async () => {
-            dropSends -= 1;
+            dropped += 1;
             throw new Error("simulated crash: connection lost while sending");
           };
         }
@@ -682,7 +684,7 @@ async function main() {
     const crashed = hashes.map((h) => lsp1.getPayment(h)!);
     const recorded = crashed[0].cell?.txHash;
     const seen = recorded ? await client.getTransaction(recorded) : undefined;
-    check(s, "both payments are on record with the same cell before it is on the network", crashed.every((p) => p.state === "CELL_PENDING" && p.cell?.txHash === recorded) && !!recorded && dropSends === 0 && (!seen || seen.status === "unknown"), `states ${crashed.map((p) => p.state).join(", ")}, recorded ${recorded}, node knows it: ${seen?.status ?? "no"}`);
+    check(s, "both payments are on record with the same cell before it is on the network", crashed.every((p) => p.state === "CELL_PENDING" && p.cell?.txHash === recorded) && !!recorded && dropped >= 1 && (!seen || seen.status === "unknown"), `states ${crashed.map((p) => p.state).join(", ")}, recorded ${recorded}, sends dropped ${dropped}, node knows it: ${seen?.status ?? "no"}`);
 
     // Second life: restart from the state file.
     const lsp2 = new AsyncReceiveLsp({ ...batchConfig, log: (m) => log(`lsp#5: ${m}`) });

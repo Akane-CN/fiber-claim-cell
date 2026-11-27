@@ -247,7 +247,8 @@ test("the relay recovers each payment's hash and preimage from a batch claim", a
   const client = {
     findTransactions: async function* () {
       for (let i = 0; i < txs.length; i++) {
-        yield { txHash: txs[i].hash(), blockNumber: 10n, isInput: true };
+        // Ordered by lock args, not by block, as the indexer returns them.
+        yield { txHash: txs[i].hash(), blockNumber: [5n, 20n, 10n][i], isInput: true };
       }
     },
     getTransaction: async (txHash: string) => ({ transaction: txs.find((t) => t.hash() === txHash)! }),
@@ -260,4 +261,7 @@ test("the relay recovers each payment's hash and preimage from a batch claim", a
     claims.map((c) => [c.paymentHash, c.preimage]),
     [...hashes.map((h, i) => [h, batchPreimages[i]]), [hashes[0], batchPreimages[0]]],
   );
+  // An entry older than `fromBlock` is skipped; the newer ones after it are not.
+  const recent = await findClaims({ client, deployment, fromBlock: 8n });
+  assert.deepEqual(recent.map((c) => c.paymentHash), [hashes[0]]);
 });
