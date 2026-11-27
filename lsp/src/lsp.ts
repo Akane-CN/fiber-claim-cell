@@ -1219,7 +1219,16 @@ export class AsyncReceiveLsp {
   private async stepClaimed(payment: PaymentRecord) {
     const fiber = this.config.fiber;
     if (!payment.settleCalled) {
-      await fiber.settleInvoice(payment.paymentHash, payment.preimage!);
+      try {
+        await fiber.settleInvoice(payment.paymentHash, payment.preimage!);
+      } catch (err) {
+        // The node can get there first: on path A it learns the preimage from
+        // the outgoing payment and may settle the incoming one by itself. The
+        // status check below is what counts either way.
+        if (!/already paid/i.test(String((err as Error).message))) {
+          throw err;
+        }
+      }
       payment.settleCalled = true;
       this.persist();
     }

@@ -146,8 +146,8 @@ async function main() {
   const sent = await waitFor(
     "the payer's channel to be usable",
     () => nodes.payer.rpc.sendPayment({ invoice }),
-    90_000,
-    3000,
+    40 * 60_000,
+    5000,
   );
   const paymentHash = sent.payment_hash as Hex;
   log(`payer sent ${paymentHash}`);
@@ -233,7 +233,8 @@ async function main() {
     await pay.waitForSelector("#invoice", { timeout: 30_000 });
     const batchInvoice = (await pay.textContent("#invoice"))!.trim();
     await pay.close();
-    return (await nodes.payer.rpc.sendPayment({ invoice: batchInvoice })).payment_hash as Hex;
+    const paid = await waitFor("the payer to find a route", () => nodes.payer.rpc.sendPayment({ invoice: batchInvoice }), 40 * 60_000, 5000);
+    return paid.payment_hash as Hex;
   };
   const statuses = async (hashes: Hex[]) =>
     Promise.all(hashes.map(async (hash) => {

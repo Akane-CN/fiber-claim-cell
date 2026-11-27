@@ -239,6 +239,14 @@ async function main() {
       check(s, name, err instanceof ClaimCellRejected && pattern.test((err as Error).message), (err as Error).message);
     }
   };
+  /**
+   * The payer pays an invoice. A send that finds no route is tried again:
+   * right after a restart a channel needs a moment, and after a payment has
+   * been returned the Fiber node will not route that amount or more over the
+   * same channel for about 20 minutes (its payment-history estimate).
+   */
+  const pay = (invoice: string) =>
+    waitFor("the payer to find a route", () => nodes.payer.rpc.sendPayment({ invoice }), 40 * 60_000, 5000);
   const requestInvoice = (receiverId: string, amount: bigint) =>
     callLsp<{ invoice: string; paymentHash: Hex }>(LSP_URL, "lsp_async_request_invoice", {
       receiver_id: receiverId,
@@ -267,7 +275,7 @@ async function main() {
 
     const woken = new Promise<void>((r) => (onWake = r));
     // Right after a restart a channel may need a moment before it can route.
-    await waitFor("the payer's channel to be usable", () => nodes.payer.rpc.sendPayment({ invoice }), 120_000, 3000);
+    await pay(invoice);
     log(`${s}: payer sent ${paymentHash}`);
     await woken;
     check(s, "LSP held the payment and sent a wake-up", lspState(paymentHash) === "HELD", `LSP state ${lspState(paymentHash)}, wake-ups ${wakes}`);
@@ -313,7 +321,7 @@ async function main() {
     const receiver = await register(receiverLock, pool.map((e) => e.hash), false);
     const { invoice, paymentHash } = await requestInvoice(receiver.receiverId, amount);
     const entry = pool[0];
-    await nodes.payer.rpc.sendPayment({ invoice });
+    await pay(invoice);
     log(`${s}: payer sent ${paymentHash}`);
 
     await waitLspState(paymentHash, ["CELL_LIVE"], 300_000);
@@ -400,7 +408,7 @@ async function main() {
     const hashes: Hex[] = [];
     for (const amount of amounts.slice(0, 2)) {
       const { invoice, paymentHash } = await requestInvoice(receiver.receiverId, amount);
-      await nodes.payer.rpc.sendPayment({ invoice });
+      await pay(invoice);
       hashes.push(paymentHash);
       log(`${s}: payer sent ${paymentHash}`);
     }
@@ -414,7 +422,7 @@ async function main() {
     // The third payment fills the batch.
     {
       const { invoice, paymentHash } = await requestInvoice(receiver.receiverId, amounts[2]);
-      await nodes.payer.rpc.sendPayment({ invoice });
+      await pay(invoice);
       hashes.push(paymentHash);
       log(`${s}: payer sent ${paymentHash}`);
     }
@@ -478,7 +486,7 @@ async function main() {
     (lsp as unknown as { config: { testClaimExpirySeconds?: bigint } }).config.testClaimExpirySeconds = 90n;
     const before = await payerBalance(nodes.payer, nodes.lsp.pubkey);
     const { invoice, paymentHash } = await requestInvoice(receiver.receiverId, amount);
-    await nodes.payer.rpc.sendPayment({ invoice });
+    await pay(invoice);
     log(`${s}: payer sent ${paymentHash}`);
 
     await waitLspState(paymentHash, ["CELL_LIVE", "REFUNDING", "FAILED"], 300_000);
@@ -527,7 +535,7 @@ async function main() {
     const hashes: Hex[] = [];
     for (const amount of amounts) {
       const { invoice, paymentHash } = await requestInvoice(receiver.receiverId, amount);
-      await nodes.payer.rpc.sendPayment({ invoice });
+      await pay(invoice);
       hashes.push(paymentHash);
       log(`${s}: payer sent ${paymentHash}`);
     }
@@ -586,7 +594,7 @@ async function main() {
     const receiver = lsp1.register({ lock: receiverLock, hashAlgorithm: "ckb_hash", hashes: pool.map((e) => e.hash) });
     const before = await payerBalance(nodes.payer, nodes.lsp.pubkey);
     const { invoice, paymentHash } = await lsp1.requestInvoice({ receiverId: receiver.receiverId, amount });
-    await nodes.payer.rpc.sendPayment({ invoice });
+    await pay(invoice);
     log(`${s}: payer sent ${paymentHash}`);
     await waitFor("lsp#1 to hold the payment", async () => { await lsp1.tick(); return lsp1.getPayment(paymentHash)?.state === "HELD"; }, 120_000, 2000);
     await lsp1.tick();
@@ -674,7 +682,7 @@ async function main() {
     const hashes: Hex[] = [];
     for (const amount of amounts) {
       const { invoice, paymentHash } = await lsp1.requestInvoice({ receiverId: receiver.receiverId, amount });
-      await nodes.payer.rpc.sendPayment({ invoice });
+      await pay(invoice);
       hashes.push(paymentHash);
       log(`${s}: payer sent ${paymentHash}`);
     }

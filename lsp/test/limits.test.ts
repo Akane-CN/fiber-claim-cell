@@ -273,3 +273,17 @@ test("a batch cell counts once as a cell, and each payment for its own share", a
   const { lsp: capped } = await lspWith({ maxCells: 1 }, seed);
   assert.match((await hold(capped, 904)).note ?? "", /as many claim cells open as it allows/);
 });
+
+test("a payment the node settled by itself still ends as settled", async () => {
+  const seed = liveCell("x");
+  (seed.payments[hash(900)] as Record<string, unknown>).preimage = hash(7);
+  const { lsp, node } = await lspWith({}, seed);
+  Object.assign(node.fiber, {
+    settleInvoice: async () => {
+      throw new Error("settle_invoice: Invoice is already paid");
+    },
+    invoiceStatus: async () => "Paid",
+  });
+  await lsp.tick();
+  assert.equal(lsp.getPayment(hash(900))!.state, "SETTLED");
+});
