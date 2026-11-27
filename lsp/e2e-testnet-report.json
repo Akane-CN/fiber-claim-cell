@@ -1,25 +1,31 @@
 {
   "network": "ckb-testnet",
-  "finishedAt": "2026-11-17T11:50:50.482Z",
+  "finishedAt": "2026-11-27T10:27:51.316Z",
   "fiber": {
     "version": "0.10.1",
     "commit": "21c4dfb 2026-11-14"
   },
   "claimLock": {
-    "txHash": "0xb367c3c1a9b840df3c4ea5838ec2190a1a6a16f61da9961912c38d5dd520e186",
+    "txHash": "0xc9dbad5d38fc36eccbe6768a98f939aadeafca36d8169de0d68eac886b5ffa64",
     "index": 0,
-    "codeHash": "0x8db24f4dc53d59e572397ee60c9fb1783f7a15cb22908b85ce329edca71de623",
-    "size": 16896
+    "codeHash": "0xe179e9ac8fd85235fa4123561a932f0c415e39922c4bc7876dee967032a3591b",
+    "size": 17920
   },
   "transactions": {
-    "claimCellCreate": "https://testnet.explorer.nervos.org/transaction/0x0b616b8edd3ee205719244cb7814b3ba9238ca7fb5105e57b6e56f24217b6531",
-    "claim": "https://testnet.explorer.nervos.org/transaction/0x59b813b8fbfd3ae095504fa2302ba42a0a12aa40f37e3d858d2f4ab260760eb7",
-    "refundCellCreate": "https://testnet.explorer.nervos.org/transaction/0x6af3d22d09cb6dffd73c99bd7fb75b48b1fcf2e58ed6172f6cfbd928a7c7257b",
-    "refund": "https://testnet.explorer.nervos.org/transaction/0xbe002334bc2ed607859d95d48569d18781892a1a7ad9499e8e08221326904aa3",
-    "outageCellCreate": "https://testnet.explorer.nervos.org/transaction/0x245fca069c922d42b6023e6434b20a9c8ea8aae22dc9a8cab2ca83211b03bfbc",
-    "outageRefund": "https://testnet.explorer.nervos.org/transaction/0x5ba6d757e187d16f718d266d13c64b265a8a171874e3400c85ac785df0cedc5c"
+    "claimCellCreate": "https://testnet.explorer.nervos.org/transaction/0x63aedbdad2fdba4cfb7bce3526633f3a7214c392354cc88542ff1f7667d2d8b1",
+    "claim": "https://testnet.explorer.nervos.org/transaction/0x51cad620d44e246ea3265ad339bb08328b1ba2a9cfd852d751e435cbe9ef64a6",
+    "batchCellCreate": "https://testnet.explorer.nervos.org/transaction/0x67415ec37eb7e1a3d655c1eecaede0932dafeb77009164f635b12b8e04671bcf",
+    "batchClaim": "https://testnet.explorer.nervos.org/transaction/0x00b6c8ea8987617d8e77528ff6b1b5f77d2f5cd7c2a3ee55304628ee9b6879e3",
+    "refundCellCreate": "https://testnet.explorer.nervos.org/transaction/0x0b8966a1b820192eae0d9220159c7a4e8c02c7fd354076dc56cc62f9003ff26d",
+    "refund": "https://testnet.explorer.nervos.org/transaction/0xffa855598b066524480a9ed3de2ae2dc52c224864f10a1873c11a367b6230867",
+    "batchRefundCellCreate": "https://testnet.explorer.nervos.org/transaction/0x793e168e54d99d5ec659485bfa42fa2515de57c15cc85349482dddd203e19609",
+    "batchRefund": "https://testnet.explorer.nervos.org/transaction/0xa0a333ab58a4cc5e613553a09cd84f7d2d175aad1cdf4ef1dc92f8c204ad8425",
+    "outageCellCreate": "https://testnet.explorer.nervos.org/transaction/0xdd15481b02296821a2dae3d927210e244fb163c37c97fcef7f2d2f9504f0b37b",
+    "outageRefund": "https://testnet.explorer.nervos.org/transaction/0x95c752b47bbf3e92770eb736a68ae7a1bb18a78ba11bdba62c5ddc51f8da5495",
+    "batchOutageCellCreate": "https://testnet.explorer.nervos.org/transaction/0x28de3ad16873ac3ca3386784650556693a458978148b3d0ea9c4df24e122615d",
+    "batchOutageClaim": "https://testnet.explorer.nervos.org/transaction/0x2336687b4785c57a44b4c1f5413e7ae5329e83261c99dfbda3817683f21f2320"
   },
-  "passed": 27,
+  "passed": 56,
   "failed": 0,
   "checks": [
     {
@@ -44,7 +50,7 @@
       "scenario": "A: receiver wakes up, paid over its channel",
       "name": "payer received the receiver's preimage as proof",
       "ok": true,
-      "detail": "preimage 0x01eed3331576f2fed3426e7261bb465e5d5ac4970e59b79ad419d13843174db3"
+      "detail": "preimage 0x4cea1f9b80b49f44e6e9e9a76d65090503fea6d849ade36e68b510adee21091e"
     },
     {
       "scenario": "A: receiver wakes up, paid over its channel",
@@ -68,7 +74,7 @@
       "scenario": "B: receiver offline, claims on L1 with an empty wallet",
       "name": "LSP opened a claim cell",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0x0b616b8edd3ee205719244cb7814b3ba9238ca7fb5105e57b6e56f24217b6531"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x63aedbdad2fdba4cfb7bce3526633f3a7214c392354cc88542ff1f7667d2d8b1"
     },
     {
       "scenario": "B: receiver offline, claims on L1 with an empty wallet",
@@ -92,7 +98,7 @@
       "scenario": "B: receiver offline, claims on L1 with an empty wallet",
       "name": "receiver claimed with no signature and no CKB of its own",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0x59b813b8fbfd3ae095504fa2302ba42a0a12aa40f37e3d858d2f4ab260760eb7 — receiver holds 298.7 CKB"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x51cad620d44e246ea3265ad339bb08328b1ba2a9cfd852d751e435cbe9ef64a6 — receiver holds 298.7 CKB"
     },
     {
       "scenario": "B: receiver offline, claims on L1 with an empty wallet",
@@ -104,13 +110,115 @@
       "scenario": "B: receiver offline, claims on L1 with an empty wallet",
       "name": "payer received the preimage the receiver put on chain",
       "ok": true,
-      "detail": "preimage 0x3a485127d6939224add18e1c2d5df0283e9c79b945ccb69f49377ef079bd936b"
+      "detail": "preimage 0xe2c4a7881e22ca7fb81134fc97d23d73bc18ad664f60a3a75d6b5ed6e8b4d63c"
     },
     {
       "scenario": "B: receiver offline, claims on L1 with an empty wallet",
       "name": "LSP read the preimage from L1 and settled upstream",
       "ok": true,
       "detail": "LSP state SETTLED"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "two held payments wait for the batch, no cell is opened",
+      "ok": true,
+      "detail": "states HELD, HELD; exposure 0"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "both payments are pending for the payer meanwhile",
+      "ok": true,
+      "detail": "payer status Inflight, Inflight"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "the third payment made the LSP open one cell for all three",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x67415ec37eb7e1a3d655c1eecaede0932dafeb77009164f635b12b8e04671bcf — batch of 3"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "the cell is no larger than a cell for one payment",
+      "ok": true,
+      "detail": "args 89 bytes, capacity 149.911 CKB, pays 88.91 CKB"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "the LSP's committed CKB is the one cell, not three",
+      "ok": true,
+      "detail": "exposure 149.911 CKB"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "receiver refuses a batch cell that pays less than the three payments are worth",
+      "ok": true,
+      "detail": "claim cell pays 8891000000, expected at least 8891000001"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "receiver refuses when the LSP's list leaves a payment out",
+      "ok": true,
+      "detail": "claim cell does not commit to exactly these payments"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "receiver refuses when the LSP's list is in another order",
+      "ok": true,
+      "detail": "claim cell does not commit to exactly these payments"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "receiver refuses to treat a batch cell as a single payment's cell",
+      "ok": true,
+      "detail": "claim cell is a batch cell"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "receiver verified the batch cell on chain",
+      "ok": true,
+      "detail": "4 confirmations, pays 88.91 CKB for 3 payments"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "the chain rejects a claim that reveals only two of the three preimages",
+      "ok": true,
+      "detail": "Client request error TransactionFailedToVerify: Verification failed Script(TransactionScriptError { source: Inputs[0].Lock, cause: ValidationFailure: see error code 20 on page https://nervosnetwork.gi"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "one claim, with no signature and no CKB of the receiver's, paid all three",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x00b6c8ea8987617d8e77528ff6b1b5f77d2f5cd7c2a3ee55304628ee9b6879e3 — receiver holds 88.91 CKB"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "all three of the payer's payments succeeded after the claim",
+      "ok": true,
+      "detail": "status Success, Success, Success"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "the payer holds each payment's own preimage",
+      "ok": true,
+      "detail": "preimages 0xfd0f80f6, 0x03594a46, 0x62fef267…"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "LSP read all three preimages from L1 and settled each invoice",
+      "ok": true,
+      "detail": "LSP states SETTLED, SETTLED, SETTLED"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "payer paid exactly the three invoices plus routing fees",
+      "ok": true,
+      "detail": "paid 90 CKB (fees 0 shannons)"
+    },
+    {
+      "scenario": "E: three small payments, one claim cell, one claim",
+      "name": "no CKB is left committed for this receiver",
+      "ok": true,
+      "detail": "exposure 0"
     },
     {
       "scenario": "C: nobody claims, LSP refunds and the payer is made whole",
@@ -122,7 +230,7 @@
       "scenario": "C: nobody claims, LSP refunds and the payer is made whole",
       "name": "LSP refunded the claim cell after expiry",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0xbe002334bc2ed607859d95d48569d18781892a1a7ad9499e8e08221326904aa3"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0xffa855598b066524480a9ed3de2ae2dc52c224864f10a1873c11a367b6230867"
     },
     {
       "scenario": "C: nobody claims, LSP refunds and the payer is made whole",
@@ -134,13 +242,49 @@
       "scenario": "C: nobody claims, LSP refunds and the payer is made whole",
       "name": "payer's channel balance is back to what it was",
       "ok": true,
-      "detail": "before 400 CKB, after 400 CKB"
+      "detail": "before 310 CKB, after 310 CKB"
     },
     {
       "scenario": "C: nobody claims, LSP refunds and the payer is made whole",
       "name": "LSP's invoice is cancelled",
       "ok": true,
       "detail": "invoice Cancelled"
+    },
+    {
+      "scenario": "F: nobody claims a batch cell, one refund returns both payments",
+      "name": "two payments of a batch of up to three keep waiting",
+      "ok": true,
+      "detail": "states HELD, HELD"
+    },
+    {
+      "scenario": "F: nobody claims a batch cell, one refund returns both payments",
+      "name": "the receiver's request flushed the batch into one cell",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x793e168e54d99d5ec659485bfa42fa2515de57c15cc85349482dddd203e19609 — batch of 2"
+    },
+    {
+      "scenario": "F: nobody claims a batch cell, one refund returns both payments",
+      "name": "LSP refunded the batch cell after expiry, with one transaction",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0xa0a333ab58a4cc5e613553a09cd84f7d2d175aad1cdf4ef1dc92f8c204ad8425"
+    },
+    {
+      "scenario": "F: nobody claims a batch cell, one refund returns both payments",
+      "name": "both of the payer's payments failed cleanly",
+      "ok": true,
+      "detail": "status Failed, Failed"
+    },
+    {
+      "scenario": "F: nobody claims a batch cell, one refund returns both payments",
+      "name": "payer's channel balance is back to what it was",
+      "ok": true,
+      "detail": "before 310 CKB, after 310 CKB"
+    },
+    {
+      "scenario": "F: nobody claims a batch cell, one refund returns both payments",
+      "name": "both of the LSP's invoices are cancelled",
+      "ok": true,
+      "detail": "invoices Cancelled, Cancelled"
     },
     {
       "scenario": "D: LSP crashes and is down at expiry; nothing is paid twice or lost",
@@ -152,34 +296,70 @@
       "scenario": "D: LSP crashes and is down at expiry; nothing is paid twice or lost",
       "name": "the claim cell is on record before it is on the network",
       "ok": true,
-      "detail": "state CELL_PENDING, recorded 0x245fca069c922d42b6023e6434b20a9c8ea8aae22dc9a8cab2ca83211b03bfbc, node knows it: no"
+      "detail": "state CELL_PENDING, recorded 0xdd15481b02296821a2dae3d927210e244fb163c37c97fcef7f2d2f9504f0b37b, node knows it: no"
     },
     {
       "scenario": "D: LSP crashes and is down at expiry; nothing is paid twice or lost",
       "name": "after the restart the same transaction was sent, and only one claim cell exists",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0x245fca069c922d42b6023e6434b20a9c8ea8aae22dc9a8cab2ca83211b03bfbc — 1 cell(s) for this payment"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0xdd15481b02296821a2dae3d927210e244fb163c37c97fcef7f2d2f9504f0b37b — 1 cell(s) for this payment"
     },
     {
       "scenario": "D: LSP crashes and is down at expiry; nothing is paid twice or lost",
       "name": "a keyless watcher refunded the cell to the LSP while the LSP was down",
       "ok": true,
-      "detail": "https://testnet.explorer.nervos.org/transaction/0x5ba6d757e187d16f718d266d13c64b265a8a171874e3400c85ac785df0cedc5c — 298.7 CKB back under the LSP's lock"
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x95c752b47bbf3e92770eb736a68ae7a1bb18a78ba11bdba62c5ddc51f8da5495 — 298.7 CKB back under the LSP's lock"
     },
     {
       "scenario": "D: LSP crashes and is down at expiry; nothing is paid twice or lost",
       "name": "the restarted LSP recognised the refund and released the payment",
       "ok": true,
-      "detail": "refunded in 0x5ba6d757e187d16f718d266d13c64b265a8a171874e3400c85ac785df0cedc5c; incoming TLC returned"
+      "detail": "refunded in 0x95c752b47bbf3e92770eb736a68ae7a1bb18a78ba11bdba62c5ddc51f8da5495; incoming TLC returned"
     },
     {
       "scenario": "D: LSP crashes and is down at expiry; nothing is paid twice or lost",
       "name": "payer's payment failed cleanly and its balance is back",
       "ok": true,
-      "detail": "status Failed; before 400 CKB, after 400 CKB"
+      "detail": "status Failed; before 310 CKB, after 310 CKB"
     },
     {
       "scenario": "D: LSP crashes and is down at expiry; nothing is paid twice or lost",
+      "name": "no CKB is left committed to claim cells",
+      "ok": true,
+      "detail": "exposure 0"
+    },
+    {
+      "scenario": "G: LSP crashes while sending a batch cell; the batch is neither split nor paid twice",
+      "name": "both payments are on record with the same cell before it is on the network",
+      "ok": true,
+      "detail": "states CELL_PENDING, CELL_PENDING, recorded 0x28de3ad16873ac3ca3386784650556693a458978148b3d0ea9c4df24e122615d, sends dropped 2, node knows it: no"
+    },
+    {
+      "scenario": "G: LSP crashes while sending a batch cell; the batch is neither split nor paid twice",
+      "name": "after the restart the same transaction was sent, and one batch cell exists",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x28de3ad16873ac3ca3386784650556693a458978148b3d0ea9c4df24e122615d — 1 cell(s) for this batch"
+    },
+    {
+      "scenario": "G: LSP crashes while sending a batch cell; the batch is neither split nor paid twice",
+      "name": "the receiver claimed the batch while the LSP was down",
+      "ok": true,
+      "detail": "https://testnet.explorer.nervos.org/transaction/0x2336687b4785c57a44b4c1f5413e7ae5329e83261c99dfbda3817683f21f2320 — receiver holds 198.8 CKB"
+    },
+    {
+      "scenario": "G: LSP crashes while sending a batch cell; the batch is neither split nor paid twice",
+      "name": "a keyless relay recovers each payment's hash and preimage from the batch claim",
+      "ok": true,
+      "detail": "2 claims: 0x54bf36c7, 0x2eee7fd1…"
+    },
+    {
+      "scenario": "G: LSP crashes while sending a batch cell; the batch is neither split nor paid twice",
+      "name": "the restarted LSP settled both payments from what is on chain",
+      "ok": true,
+      "detail": "status Success, Success"
+    },
+    {
+      "scenario": "G: LSP crashes while sending a batch cell; the batch is neither split nor paid twice",
       "name": "no CKB is left committed to claim cells",
       "ok": true,
       "detail": "exposure 0"
