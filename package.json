@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./receiver": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    },
     "./testnet-env": {
       "types": "./dist/testnet-env.d.ts",
       "default": "./dist/testnet-env.js"

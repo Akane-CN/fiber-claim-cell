@@ -37,6 +37,7 @@ npm install github:Akane-CN/fiber-claim-cell#<commit>
 
 ```ts
 import { AsyncReceiveLsp, createLspServer, derivePool, verifyClaimCell } from "fiber-claim-cell";
+import { derivePool, buildClaimForVerifiedCell } from "fiber-claim-cell/receiver"; // browser-safe subset for a receive page
 import { startTestEnv } from "fiber-claim-cell/testnet-env"; // local Fiber nodes against testnet, for tests
 import deployment from "fiber-claim-cell/deployments/testnet.json" with { type: "json" };
 ```
