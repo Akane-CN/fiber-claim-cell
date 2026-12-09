@@ -25,6 +25,19 @@ jobs:
           npm run typecheck
           npm test
 
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the package that installs from GitHub
+        run: |
+          npm ci
+          npm run build
+          npm pack --dry-run
+
   app:
     runs-on: ubuntu-latest
     steps:

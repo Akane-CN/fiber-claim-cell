@@ -27,6 +27,22 @@ What exists so far: a draft of RFC 0001, its L1 lock script implemented and veri
 | `app/` | Receive web app: receive with an existing wallet, with no change to the wallet |
 | `lsp/` | Reference implementation of the LSP-side module, the receiver's verification logic, and the Fiber end-to-end tests |
 
+## Use as a dependency
+
+The LSP module, the receiver logic and the claim-cell transactions install straight from GitHub; npm builds the package on install:
+
+```bash
+npm install github:Akane-CN/fiber-claim-cell#<commit>
+```
+
+```ts
+import { AsyncReceiveLsp, createLspServer, derivePool, verifyClaimCell } from "fiber-claim-cell";
+import { startTestEnv } from "fiber-claim-cell/testnet-env"; // local Fiber nodes against testnet, for tests
+import deployment from "fiber-claim-cell/deployments/testnet.json" with { type: "json" };
+```
+
+Pin a commit rather than a branch. The package is ESM only and needs Node.js 22.
+
 ## Build and test
 
 Rust and the `riscv64imac-unknown-none-elf` target are required:
