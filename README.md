@@ -149,3 +149,7 @@ Two caveats:
 The LSP-side module is a reference implementation, not a service ready to operate: it supports CKB payments only, keeps its state in a single JSON file, and does not rate-limit its interface by source.
 
 The script and the prototype have each had one round of internal review; see `docs/review-notes.md`. Neither has had a third-party audit. Do not use them on mainnet.
+
+## License
+
+[Apache License 2.0](LICENSE).

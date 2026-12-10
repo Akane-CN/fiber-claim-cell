@@ -2,6 +2,7 @@
   "name": "fiber-claim-cell",
   "version": "0.1.0",
   "description": "Async receive and on-chain claim for Fiber LSPs: LSP module, receiver logic and claim-cell transactions",
+  "license": "Apache-2.0",
   "type": "module",
   "exports": {
     ".": {
