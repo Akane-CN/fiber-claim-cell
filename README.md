@@ -27,6 +27,23 @@ What exists so far: a draft of RFC 0001, its L1 lock script implemented and veri
 | `app/` | Receive web app: receive with an existing wallet, with no change to the wallet |
 | `lsp/` | Reference implementation of the LSP-side module, the receiver's verification logic, and the Fiber end-to-end tests |
 
+## Use as a dependency
+
+The LSP module, the receiver logic and the claim-cell transactions install straight from GitHub; npm builds the package on install:
+
+```bash
+npm install github:Akane-CN/fiber-claim-cell#<commit>
+```
+
+```ts
+import { AsyncReceiveLsp, createLspServer, derivePool, verifyClaimCell } from "fiber-claim-cell";
+import { derivePool, buildClaimForVerifiedCell } from "fiber-claim-cell/receiver"; // browser-safe subset for a receive page
+import { startTestEnv } from "fiber-claim-cell/testnet-env"; // local Fiber nodes against testnet, for tests
+import deployment from "fiber-claim-cell/deployments/testnet.json" with { type: "json" };
+```
+
+Pin a commit rather than a branch. The package is ESM only and needs Node.js 22.
+
 ## Build and test
 
 Rust and the `riscv64imac-unknown-none-elf` target are required:
@@ -132,3 +149,7 @@ Two caveats:
 The LSP-side module is a reference implementation, not a service ready to operate: it supports CKB payments only, keeps its state in a single JSON file, and does not rate-limit its interface by source.
 
 The script and the prototype have each had one round of internal review; see `docs/review-notes.md`. Neither has had a third-party audit. Do not use them on mainnet.
+
+## License
+
+[Apache License 2.0](LICENSE).

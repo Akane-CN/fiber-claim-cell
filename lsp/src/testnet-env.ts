@@ -16,9 +16,8 @@ import { FiberRpc, toHex } from "./fiber.js";
 
 export const WORK_DIR = process.env.FIBER_E2E_DIR ?? "/home/user/.fiber-e2e";
 const FNN_BIN = process.env.FNN_BIN ?? "/home/user/.fiber-target/release/fnn";
-const FNN_CONFIG_TEMPLATE =
-  process.env.FNN_CONFIG_TEMPLATE ??
-  "/tmp/claude-0/-home-user-finance-ledger/6d967c7a-dc3c-51c8-b34f-abaa49cd3ebc/scratchpad/fiber-src/config/testnet/config.yml";
+/** The testnet config.yml from the Fiber source tree; required. */
+const FNN_CONFIG_TEMPLATE = process.env.FNN_CONFIG_TEMPLATE ?? "";
 const CKB_RPC_UPSTREAM = process.env.CKB_RPC_URL ?? "https://testnet.ckb.dev/";
 const FORWARDER_PORT = 18114;
 
@@ -150,6 +149,9 @@ function writeNodeConfig(name: NodeName, key: ccc.Hex, standaloneWatchtower = fa
     writeFileSync(keyPath, key.slice(2) + "\n", { mode: 0o600 });
   }
   const ports = PORTS[name];
+  if (!FNN_CONFIG_TEMPLATE || !existsSync(FNN_CONFIG_TEMPLATE)) {
+    throw new Error("set FNN_CONFIG_TEMPLATE to the Fiber source's config/testnet/config.yml");
+  }
   const config = readFileSync(FNN_CONFIG_TEMPLATE, "utf8")
     .replace('"/ip4/0.0.0.0/tcp/8228"', `"/ip4/127.0.0.1/tcp/${ports.p2p}"`)
     // No bootnodes: the three nodes only ever talk to each other.

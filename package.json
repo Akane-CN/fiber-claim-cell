@@ -1,0 +1,39 @@
+{
+  "name": "fiber-claim-cell",
+  "version": "0.1.0",
+  "description": "Async receive and on-chain claim for Fiber LSPs: LSP module, receiver logic and claim-cell transactions",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./receiver": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    },
+    "./testnet-env": {
+      "types": "./dist/testnet-env.d.ts",
+      "default": "./dist/testnet-env.js"
+    },
+    "./deployments/testnet.json": "./e2e/deployment.testnet.json"
+  },
+  "files": [
+    "dist",
+    "lsp/src",
+    "e2e/deployment.testnet.json"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@ckb-ccc/core": "^1.12.0",
+    "@noble/hashes": "^2.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}
