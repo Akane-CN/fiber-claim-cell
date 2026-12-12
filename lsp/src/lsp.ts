@@ -3,8 +3,8 @@
  * the per-payment state machine that drives a held payment down path A
  * (forward over a channel) or path B (claim cell on L1).
  *
- * This is a prototype. It handles CKB payments only and keeps its state in one
- * JSON file.
+ * This is a prototype. It handles CKB payments, and xUDT payments for the UDTs
+ * named in its config (`udts`), and keeps its state in one JSON file.
  *
  * Two rules keep the LSP from paying twice for one incoming payment:
  *   - a payment is only ever worked on by one caller at a time (`busy`), so
@@ -19,6 +19,8 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import {
   buildRefundTx,
   ckbClaimCellCapacity,
+  type ClaimUdt,
+  udtClaimCellCapacity,
   claimLock,
   type ClaimArgs,
   type Deployment,
@@ -28,7 +30,7 @@ import {
   minimalCapacity,
   spendOfClaimCell,
 } from "./claim.js";
-import { type FiberRpc, type HashAlgorithm, type Hex } from "./fiber.js";
+import { type FiberRpc, type HashAlgorithm, type Hex, scriptJson } from "./fiber.js";
 
 export type PaymentState =
   | "OPEN"
@@ -46,6 +48,20 @@ const FINAL_STATES: PaymentState[] = ["SETTLED", "FAILED"];
 const EXPOSED_STATES: PaymentState[] = ["CELL_PENDING", "CELL_LIVE", "REFUNDING", "CLAIMED"];
 
 export type Fee = { base: bigint; ppm: bigint };
+
+/**
+ * A UDT the LSP accepts payments in (RFC 0001, the xUDT case). On path B the
+ * LSP fronts the receiver's UDT cell and recovers it in UDT at `unitsPerCkb`,
+ * the rate quoted to receivers in get_info. Fees in UDT are the path fee's
+ * `ppm`, plus its `base` converted at the same rate.
+ */
+export type LspUdt = {
+  name: string;
+  script: ccc.ScriptLike;
+  cellDeps: ccc.CellDepLike[];
+  /** UDT base units per CKB (per 10^8 shannons). */
+  unitsPerCkb: bigint;
+};
 
 export type LspConfig = {
   fiber: FiberRpc;
@@ -122,6 +138,8 @@ export type LspConfig = {
    * waiting hours. An earlier expiry is always safe for the LSP.
    */
   testClaimExpirySeconds?: bigint;
+  /** UDTs this LSP accepts besides CKB. */
+  udts?: LspUdt[];
   log?: (message: string) => void;
 };
 
@@ -148,12 +166,16 @@ type CellRecord = {
   expirySeconds: string;
   /** The signed creation transaction, kept so that it can be sent again. */
   signedTx?: Hex;
+  /** UDT amount in the cell, for a UDT claim cell. */
+  udtAmount?: string;
 };
 
 type PaymentRecord = {
   paymentHash: Hex;
   receiverId: string;
   amount: string;
+  /** The UDT the payment is in (its type script); CKB when absent. */
+  udt?: { codeHash: Hex; hashType: string; args: Hex };
   invoice: string;
   state: PaymentState;
   createdAtMs: number;
@@ -204,6 +226,15 @@ function sameString(a: string, b: string) {
 }
 
 const applyFee = (amount: bigint, fee: Fee) => amount - fee.base - (amount * fee.ppm) / 1_000_000n;
+const CKB_SHANNONS = 100_000_000n;
+const plainScript = (s: ccc.ScriptLike) => {
+  const x = ccc.Script.from(s);
+  return { codeHash: x.codeHash, hashType: x.hashType as string, args: x.args };
+};
+/** CKB (shannons) in UDT units at the quoted rate, rounded up. */
+const toUdt = (u: LspUdt, shannons: bigint) => (shannons * u.unitsPerCkb + CKB_SHANNONS - 1n) / CKB_SHANNONS;
+/** A UDT payment's net after a path's fee: `ppm`, plus `base` converted at the rate. */
+const udtNet = (u: LspUdt, amount: bigint, fee: Fee) => amount - toUdt(u, fee.base) - (amount * fee.ppm) / 1_000_000n;
 
 export class AsyncReceiveLsp {
   private state: State = { receivers: {}, payments: {} };
@@ -249,6 +280,36 @@ export class AsyncReceiveLsp {
 
   // ------------------------------------------------------------ public API
 
+  /** The configured UDT matching a type script, if any. */
+  private findUdt(script: ccc.ScriptLike): LspUdt | undefined {
+    const hash = ccc.Script.from(script).hash();
+    return (this.config.udts ?? []).find((u) => ccc.Script.from(u.script).hash() === hash);
+  }
+
+  /** The UDT a payment is in, or undefined for CKB. */
+  private udtOf(payment: PaymentRecord): LspUdt | undefined {
+    if (!payment.udt) {
+      return undefined;
+    }
+    const udt = this.findUdt(payment.udt as ccc.ScriptLike);
+    if (!udt) {
+      throw new LspError("the payment is in a UDT this LSP no longer accepts");
+    }
+    return udt;
+  }
+
+  /** What a UDT claim cell holds, for building its refund. */
+  private claimUdt(payment: PaymentRecord): ClaimUdt | undefined {
+    const udt = this.udtOf(payment);
+    return udt && { script: udt.script, cellDeps: udt.cellDeps, amount: BigInt(payment.cell!.udtAmount ?? "0") };
+  }
+
+  /** A payment's net after a path's fee, in its own unit. */
+  private netOf(payment: PaymentRecord, fee: Fee): bigint {
+    const udt = this.udtOf(payment);
+    return udt ? udtNet(udt, BigInt(payment.amount), fee) : applyFee(BigInt(payment.amount), fee);
+  }
+
   async getInfo() {
     const c = this.config;
     return {
@@ -269,6 +330,15 @@ export class AsyncReceiveLsp {
       deltaMarginMs: c.deltaMarginMs.toString(),
       minConfirmations: c.minConfirmations ?? 24,
       nodePubkey: (await c.fiber.nodeInfo()).pubkey,
+      udts: (c.udts ?? []).map((u) => ({
+        name: u.name,
+        script: plainScript(u.script),
+        cellDeps: u.cellDeps.map((d) => {
+          const dep = ccc.CellDep.from(d);
+          return { outPoint: { txHash: dep.outPoint.txHash, index: Number(dep.outPoint.index) }, depType: dep.depType };
+        }),
+        unitsPerCkb: u.unitsPerCkb.toString(),
+      })),
     };
   }
 
@@ -392,7 +462,11 @@ export class AsyncReceiveLsp {
   }
 
   /** Public: anyone who wants to pay the receiver asks for an invoice. */
-  async requestInvoice(params: { receiverId: string; amount: bigint; description?: string }) {
+  async requestInvoice(params: { receiverId: string; amount: bigint; description?: string; udt?: ccc.ScriptLike }) {
+    const udt = params.udt === undefined ? undefined : this.findUdt(params.udt);
+    if (params.udt !== undefined && !udt) {
+      throw new LspError("this LSP does not accept that UDT");
+    }
     const receiver = this.state.receivers[params.receiverId];
     if (!receiver) {
       throw new LspError("unknown receiver");
@@ -403,7 +477,7 @@ export class AsyncReceiveLsp {
     if (!paymentHash) {
       throw new LspError("receiver has no unused payment hashes");
     }
-    if (applyFee(params.amount, this.config.feePathA) <= 0n) {
+    if ((udt ? udtNet(udt, params.amount, this.config.feePathA) : applyFee(params.amount, this.config.feePathA)) <= 0n) {
       throw new LspError("amount does not cover the fee");
     }
     const open = Object.values(this.state.payments).filter(
@@ -425,11 +499,13 @@ export class AsyncReceiveLsp {
       finalExpiryDeltaMs: this.config.dFinalMs,
       expirySeconds: this.config.invoiceExpirySeconds,
       description: params.description,
+      udtTypeScript: udt?.script,
     });
     const payment: PaymentRecord = {
       paymentHash,
       receiverId: receiver.id,
       amount: params.amount.toString(),
+      ...(udt ? { udt: plainScript(udt.script) as PaymentRecord["udt"] } : {}),
       invoice: invoice_address,
       state: "OPEN",
       createdAtMs: Date.now(),
@@ -452,7 +528,7 @@ export class AsyncReceiveLsp {
         paymentHash: p.paymentHash,
         amount: p.amount,
         state: p.state,
-        netPathA: applyFee(BigInt(p.amount), this.config.feePathA).toString(),
+        netPathA: this.netOf(p, this.config.feePathA).toString(),
         eInMs: p.eInMs,
         cell: p.cell,
       }));
@@ -467,6 +543,7 @@ export class AsyncReceiveLsp {
       .map((p) => ({
         paymentHash: p.paymentHash,
         amount: p.amount,
+        udt: p.udt,
         state: p.state,
         createdAtMs: p.createdAtMs,
         note: p.note,
@@ -525,11 +602,19 @@ export class AsyncReceiveLsp {
     if ((attr("hash_algorithm") ?? "ckb_hash") !== receiver.hashAlgorithm) {
       throw new LspError("invoice uses a different hash algorithm than the held payment");
     }
-    if (attr("udt_script") !== undefined) {
+    // The outgoing invoice is in the same unit as the held payment: CKB for CKB,
+    // and the same UDT for a UDT payment.
+    const udt = this.udtOf(payment);
+    const invoiceUdt = attr("udt_script");
+    if (udt) {
+      if (invoiceUdt !== ccc.hexFrom(ccc.Script.from(udt.script).toBytes())) {
+        throw new LspError("invoice must be in the same UDT as the held payment");
+      }
+    } else if (invoiceUdt !== undefined) {
       throw new LspError("invoice is denominated in a UDT");
     }
     const amount = BigInt(payment.amount);
-    const net = applyFee(amount, c.feePathA);
+    const net = this.netOf(payment, c.feePathA);
     const asked = parsed.invoice.amount ? BigInt(parsed.invoice.amount) : 0n;
     if (asked <= 0n || asked > net) {
       throw new LspError(`invoice amount must be between 1 and the net amount ${net}`);
@@ -663,18 +748,32 @@ export class AsyncReceiveLsp {
 
     const amount = BigInt(payment.amount);
     const receiverLock = ccc.Script.from(receiver.lock);
-    const receiverCapacity = applyFee(amount, c.feePathB);
     const tClaimMs = eIn - c.deltaSettleMs;
-    const pathBOpen =
-      receiverCapacity >= minimalCapacity(receiverLock) &&
-      receiverCapacity >= (c.minPathBAmount ?? 0n) &&
-      now + c.wMinMs + c.deltaMarginMs <= tClaimMs;
+    const inTime = now + c.wMinMs + c.deltaMarginMs <= tClaimMs;
+    const udt = this.udtOf(payment);
+    let pathBOpen: boolean;
+    let receiverCapacity: bigint;
+    let capacity: bigint;
+    let udtAmount: bigint | undefined;
+    if (udt) {
+      // The LSP fronts the receiver's UDT cell and takes its capacity back in
+      // UDT, at the quoted rate, out of the payment.
+      ({ capacity, receiverCapacity } = udtClaimCellCapacity(receiverLock, this.refundLock, udt.script));
+      udtAmount = udtNet(udt, amount, c.feePathB) - toUdt(udt, receiverCapacity);
+      pathBOpen = udtAmount > 0n && inTime;
+    } else {
+      receiverCapacity = applyFee(amount, c.feePathB);
+      capacity = ckbClaimCellCapacity(receiverCapacity, this.refundLock).capacity;
+      pathBOpen =
+        receiverCapacity >= minimalCapacity(receiverLock) &&
+        receiverCapacity >= (c.minPathBAmount ?? 0n) &&
+        inTime;
+    }
 
     if (pathBOpen) {
-      const { capacity } = ckbClaimCellCapacity(receiverCapacity, this.refundLock);
       const over = this.overExposure(payment, capacity) ?? (await this.unhealthy());
       if (!over) {
-        return this.createClaimCell(payment, receiver, receiverLock, receiverCapacity, tClaimMs);
+        return this.createClaimCell(payment, receiver, receiverLock, receiverCapacity, tClaimMs, udt && { udt, amount: udtAmount! });
       }
       // Room may appear as other cells are claimed or refunded; until the
       // claim window closes this payment simply waits.
@@ -695,6 +794,7 @@ export class AsyncReceiveLsp {
     receiverLock: ccc.Script,
     receiverCapacity: bigint,
     tClaimMs: bigint,
+    withUdt?: { udt: LspUdt; amount: bigint },
   ) {
     const c = this.config;
     const expirySeconds =
@@ -709,11 +809,22 @@ export class AsyncReceiveLsp {
       expirySeconds,
       receiverCapacity,
     };
-    const { capacity, change } = ckbClaimCellCapacity(receiverCapacity, this.refundLock);
+    const { capacity, change } = withUdt
+      ? udtClaimCellCapacity(receiverLock, this.refundLock, withUdt.udt.script)
+      : ckbClaimCellCapacity(receiverCapacity, this.refundLock);
     const tx = ccc.Transaction.from({
-      outputs: [{ lock: claimLock(c.deployment, args), capacity }],
-      outputsData: ["0x"],
+      outputs: [{ lock: claimLock(c.deployment, args), capacity, ...(withUdt ? { type: withUdt.udt.script } : {}) }],
+      outputsData: [withUdt ? ccc.hexFrom(ccc.numLeToBytes(withUdt.amount, 16)) : "0x"],
     });
+    if (withUdt) {
+      // The UDT comes from the LSP's own L1 wallet; what is left over goes back to it.
+      tx.addCellDeps(...withUdt.udt.cellDeps);
+      await tx.completeInputsByUdt(c.signer, withUdt.udt.script);
+      const left = (await tx.getInputsUdtBalance(c.client, withUdt.udt.script)) - tx.getOutputsUdtBalance(withUdt.udt.script);
+      if (left > 0n) {
+        tx.addOutput({ lock: this.refundLock, type: withUdt.udt.script }, ccc.numLeToBytes(left, 16));
+      }
+    }
     await tx.completeInputsByCapacity(c.signer);
     await tx.completeFeeBy(c.signer, 1000n);
     const signed = await c.signer.signTransaction(tx);
@@ -727,6 +838,7 @@ export class AsyncReceiveLsp {
       change: change.toString(),
       expirySeconds: expirySeconds.toString(),
       signedTx: ccc.hexFrom(signed.toBytes()),
+      ...(withUdt ? { udtAmount: withUdt.amount.toString() } : {}),
     };
     // Written down before it is sent. From here on path A is closed for this
     // hash, and a restart sends this same transaction again rather than
@@ -863,6 +975,7 @@ export class AsyncReceiveLsp {
       expirySeconds: BigInt(cell.expirySeconds),
       refundLock: this.refundLock,
       capacity: BigInt(cell.capacity),
+      udt: this.claimUdt(payment),
     });
     try {
       payment.refundTxHash = await c.client.sendTransaction(refund);

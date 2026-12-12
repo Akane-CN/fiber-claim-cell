@@ -52,6 +52,7 @@ export function createLspServer(lsp: AsyncReceiveLsp): Server {
         receiverId: p.receiver_id,
         amount: BigInt(p.amount),
         description: p.description,
+        udt: p.udt,
       }),
     lsp_async_list_pending: (p, token) => lsp.listPending(p.receiver_id, token),
     lsp_async_list_payments: (p, token) => lsp.listPayments(p.receiver_id, token),

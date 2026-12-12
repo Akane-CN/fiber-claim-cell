@@ -11,6 +11,8 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import {
   buildClaimTx,
   CKB,
+  type ClaimUdt,
+  udtCellCapacity,
   type ClaimArgs,
   decodeClaimArgs,
   type Deployment,
@@ -101,6 +103,8 @@ export type VerifiedClaimCell = {
   args: ClaimArgs;
   capacity: bigint;
   confirmations: bigint;
+  /** For a UDT claim cell: what it holds. */
+  udt?: ClaimUdt;
 };
 
 /**
@@ -121,11 +125,17 @@ export async function verifyClaimCell(params: {
   minConfirmations: bigint;
   /** Δ_margin, in seconds. */
   marginSeconds: bigint;
+  /**
+   * For a payment in a UDT: its type script, the least UDT amount the receiver
+   * agreed to, and the cell deps the claim needs. `minReceiverCapacity` is then
+   * ignored: the receiver's cell is a UDT cell the LSP fronts.
+   */
+  udt?: { script: ccc.ScriptLike; minAmount: bigint; cellDeps: ccc.CellDepLike[] };
 }): Promise<VerifiedClaimCell> {
   const { client } = params;
   const outPoint = ccc.OutPoint.from(params.outPoint);
   // Confirmed cells only: a cell that is merely in the pool can still vanish.
-  const cell = await client.getCellLive(outPoint, false, false);
+  const cell = await client.getCellLive(outPoint, !!params.udt, false);
   if (!cell) {
     throw new ClaimCellRejected("claim cell is not live on chain");
   }
@@ -133,7 +143,22 @@ export async function verifyClaimCell(params: {
   if (lock.codeHash !== params.deployment.codeHash || lock.hashType !== "data2") {
     throw new ClaimCellRejected("cell is not guarded by the expected claim lock");
   }
-  if (cell.cellOutput.type) {
+  let udt: ClaimUdt | undefined;
+  if (params.udt) {
+    const type = cell.cellOutput.type;
+    if (!type || !type.eq(ccc.Script.from(params.udt.script))) {
+      throw new ClaimCellRejected("claim cell does not hold the expected UDT");
+    }
+    const data = ccc.bytesFrom(cell.outputData);
+    if (data.length !== 16) {
+      throw new ClaimCellRejected("UDT claim cell data must be exactly the 16-byte amount");
+    }
+    const amount = ccc.numLeFromBytes(data);
+    if (amount < params.udt.minAmount) {
+      throw new ClaimCellRejected(`claim cell holds ${amount} of the UDT, expected at least ${params.udt.minAmount}`);
+    }
+    udt = { script: params.udt.script, amount, cellDeps: params.udt.cellDeps };
+  } else if (cell.cellOutput.type) {
     throw new ClaimCellRejected("unexpected type script on a CKB claim cell");
   }
   let args: ClaimArgs;
@@ -151,7 +176,7 @@ export async function verifyClaimCell(params: {
   if (args.receiverLockHash !== lockHash20(params.receiverLock)) {
     throw new ClaimCellRejected("claim cell pays a different lock");
   }
-  if (args.receiverCapacity < params.minReceiverCapacity) {
+  if (!udt && args.receiverCapacity < params.minReceiverCapacity) {
     throw new ClaimCellRejected(
       `claim cell pays ${args.receiverCapacity}, expected at least ${params.minReceiverCapacity}`,
     );
@@ -163,7 +188,8 @@ export async function verifyClaimCell(params: {
   // The claim must create a cell of exactly this capacity under the
   // receiver's lock. If that is less than such a cell needs to exist, no claim
   // can ever be valid, and revealing the preimage would give it away.
-  if (args.receiverCapacity < minimalCapacity(params.receiverLock)) {
+  const needed = udt ? udtCellCapacity(params.receiverLock, udt.script) : minimalCapacity(params.receiverLock);
+  if (args.receiverCapacity < needed) {
     throw new ClaimCellRejected("claim cell pays too little to form a cell under the receiver's lock");
   }
   // Likewise the LSP's change, when there is any, must be able to form a cell.
@@ -196,7 +222,7 @@ export async function verifyClaimCell(params: {
   if (nowSeconds + params.marginSeconds > args.expirySeconds) {
     throw new ClaimCellRejected("too close to the claim cell's expiry to claim safely");
   }
-  return { outPoint, args, capacity, confirmations };
+  return { outPoint, args, capacity, confirmations, udt };
 }
 
 /**
@@ -224,5 +250,6 @@ export function buildClaimForVerifiedCell(params: {
     refundLock: params.refundLock,
     receiverCapacity: cell.args.receiverCapacity,
     change: surplus > FEE_CAP ? surplus - FEE_RESERVE : 0n,
+    udt: cell.udt,
   });
 }
