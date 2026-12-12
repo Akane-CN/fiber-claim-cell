@@ -2,8 +2,8 @@
  * HTTP JSON-RPC front end for the LSP (RFC 0001, "LSP interface").
  *
  * Receiver methods take the receiver id as a parameter and the token issued at
- * registration as a bearer token. `lsp_async_get_info` and
- * `lsp_async_request_invoice` are public.
+ * registration as a bearer token. `lsp_async_get_info`,
+ * `lsp_async_request_invoice` and `lsp_async_payment_owner` are public.
  *
  * The module bounds what one receiver can make it store. Limiting how often
  * one client may call is left to whatever the operator puts in front of it.
@@ -54,6 +54,7 @@ export function createLspServer(lsp: AsyncReceiveLsp): Server {
         description: p.description,
         udt: p.udt,
       }),
+    lsp_async_payment_owner: (p) => lsp.paymentOwner(p.payment_hash),
     lsp_async_list_pending: (p, token) => lsp.listPending(p.receiver_id, token),
     lsp_async_list_payments: (p, token) => lsp.listPayments(p.receiver_id, token),
     lsp_async_receive: (p, token) =>

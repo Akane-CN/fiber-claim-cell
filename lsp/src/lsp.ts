@@ -461,6 +461,26 @@ export class AsyncReceiveLsp {
     return receiver;
   }
 
+  /**
+   * Public: whose hash this is. A payer handed an invoice by a third party (for
+   * example a game operator that holds a stake) can check, before paying, that
+   * the payment can only be settled with the preimage of this receiver, whose
+   * lock is shown. Only hashes registered here are known.
+   */
+  paymentOwner(paymentHash: string) {
+    const id = this.hashOwner.get(paymentHash as Hex);
+    const receiver = id === undefined ? undefined : this.state.receivers[id];
+    if (!receiver) {
+      throw new LspError("unknown payment hash");
+    }
+    return {
+      receiverId: receiver.id,
+      lock: receiver.lock,
+      lockHash: ccc.Script.from(receiver.lock).hash(),
+      hashAlgorithm: receiver.hashAlgorithm,
+    };
+  }
+
   /** Public: anyone who wants to pay the receiver asks for an invoice. */
   async requestInvoice(params: { receiverId: string; amount: bigint; description?: string; udt?: ccc.ScriptLike }) {
     const udt = params.udt === undefined ? undefined : this.findUdt(params.udt);
