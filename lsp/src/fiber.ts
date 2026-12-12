@@ -6,6 +6,8 @@
  * in the code base has to care.
  */
 
+import { ccc } from "@ckb-ccc/core";
+
 export type Hex = `0x${string}`;
 
 export type InvoiceStatus = "Open" | "Cancelled" | "Expired" | "Received" | "Paid";
@@ -38,6 +40,12 @@ export class FiberRpcError extends Error {
 }
 
 export const toHex = (n: bigint | number): Hex => `0x${BigInt(n).toString(16)}`;
+
+/** A script in the node's JSON-RPC form. */
+export function scriptJson(script: ccc.ScriptLike) {
+  const s = ccc.Script.from(script);
+  return { code_hash: s.codeHash, hash_type: s.hashType, args: s.args };
+}
 
 export class FiberRpc {
   private id = 0;
@@ -74,6 +82,8 @@ export class FiberRpc {
 
   /** Creates a hold invoice: the node knows the hash but not the preimage. */
   newHoldInvoice(params: {
+    /** Denominates the invoice in this UDT (its type script); CKB when absent. */
+    udtTypeScript?: ccc.ScriptLike;
     amount: bigint;
     paymentHash: Hex;
     hashAlgorithm: HashAlgorithm;
@@ -91,6 +101,7 @@ export class FiberRpc {
       expiry: toHex(params.expirySeconds),
       description: params.description,
       allow_mpp: false,
+      ...(params.udtTypeScript ? { udt_type_script: scriptJson(params.udtTypeScript) } : {}),
     });
   }
 

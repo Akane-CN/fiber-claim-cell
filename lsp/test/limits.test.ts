@@ -150,3 +150,15 @@ test("a waiting payment is returned once its claim window has closed", async () 
   assert.equal(payment.state, "FAILED");
   assert.deepEqual(node.cancelled, [payment.paymentHash]);
 });
+
+test("anyone can ask whose a payment hash is, before paying an invoice locked by it", async () => {
+  const { lsp } = await lspWith({});
+  const { receiverId } = lsp.register({ lock: lock("44"), hashAlgorithm: "ckb_hash", hashes: [hash(700), hash(701)] });
+  const owner = lsp.paymentOwner(hash(701));
+  assert.equal(owner.receiverId, receiverId);
+  assert.equal(owner.lockHash, lock("44").hash());
+  assert.throws(() => lsp.paymentOwner(hash(702)), /unknown payment hash/);
+  // A used hash still names its receiver: the invoice a payer holds was issued for it.
+  const { paymentHash } = await lsp.requestInvoice({ receiverId, amount: 300n * CKB });
+  assert.equal(lsp.paymentOwner(paymentHash).receiverId, receiverId);
+});

@@ -125,9 +125,44 @@ export function ckbClaimCellCapacity(receiverCapacity: bigint, refundLock: ccc.S
   return { capacity: receiverCapacity + change + FEE_RESERVE, change };
 }
 
+/** A UDT the claim cell carries instead of plain CKB (RFC 0001: the xUDT case). */
+export type ClaimUdt = {
+  /** The UDT's type script. */
+  script: ccc.ScriptLike;
+  /** The UDT amount in the cell (16 bytes, little-endian, in the cell data). */
+  amount: bigint;
+  /** Cell deps the UDT's type script needs (for xUDT, its code cell). */
+  cellDeps: ccc.CellDepLike[];
+};
+
+const udtData = (amount: bigint) => ccc.hexFrom(ccc.numLeToBytes(amount, 16));
+
+/** Smallest capacity a UDT cell (16-byte amount) under this lock can have. */
+export function udtCellCapacity(lock: ccc.ScriptLike, type: ccc.ScriptLike): bigint {
+  const l = ccc.Script.from(lock);
+  const t = ccc.Script.from(type);
+  return BigInt(8 + 33 + ccc.bytesFrom(l.args).length + 33 + ccc.bytesFrom(t.args).length + 16) * CKB;
+}
+
+/**
+ * Sizes a UDT claim cell. The receiver's UDT cell is fronted by the LSP
+ * (`receiverCapacity`, owned by the receiver after the claim); the rest of the
+ * claim cell's own occupied capacity is the LSP's change.
+ */
+export function udtClaimCellCapacity(receiverLock: ccc.ScriptLike, refundLock: ccc.ScriptLike, type: ccc.ScriptLike) {
+  const t = ccc.Script.from(type);
+  const occupied = BigInt(8 + 32 + 1 + ARGS_LEN + 33 + ccc.bytesFrom(t.args).length + 16) * CKB;
+  const receiverCapacity = udtCellCapacity(receiverLock, type);
+  const shortfall = occupied > receiverCapacity ? occupied - receiverCapacity : 0n;
+  const refundMinimum = minimalCapacity(refundLock);
+  const change = shortfall === 0n ? 0n : shortfall > refundMinimum ? shortfall : refundMinimum;
+  return { capacity: receiverCapacity + change + FEE_RESERVE, receiverCapacity, change };
+}
+
 /**
  * The claim transaction: one input, no signature. Output 0 pays the receiver,
  * output 1 returns the LSP's change; the fee comes out of the cell itself.
+ * With `udt`, output 0 carries the UDT (same type, the full amount).
  */
 export function buildClaimTx(params: {
   deployment: Deployment;
@@ -137,16 +172,21 @@ export function buildClaimTx(params: {
   refundLock: ccc.ScriptLike;
   receiverCapacity: bigint;
   change: bigint;
+  udt?: ClaimUdt;
 }): ccc.Transaction {
-  const outputs = [{ lock: params.receiverLock, capacity: params.receiverCapacity }];
+  const outputs: ccc.CellOutputLike[] = [
+    { lock: params.receiverLock, capacity: params.receiverCapacity, ...(params.udt ? { type: params.udt.script } : {}) },
+  ];
+  const outputsData: ccc.HexLike[] = [params.udt ? udtData(params.udt.amount) : "0x"];
   if (params.change > 0n) {
     outputs.push({ lock: params.refundLock, capacity: params.change });
+    outputsData.push("0x");
   }
   return ccc.Transaction.from({
-    cellDeps: [lockDep(params.deployment)],
+    cellDeps: [lockDep(params.deployment), ...(params.udt?.cellDeps ?? [])],
     inputs: [{ previousOutput: params.outPoint, since: 0n }],
     outputs,
-    outputsData: outputs.map(() => "0x"),
+    outputsData,
     witnesses: [ccc.hexFrom(ccc.WitnessArgs.from({ lock: params.preimage }).toBytes())],
   });
 }
@@ -158,17 +198,20 @@ export function buildRefundTx(params: {
   expirySeconds: bigint;
   refundLock: ccc.ScriptLike;
   capacity: bigint;
+  udt?: ClaimUdt;
 }): ccc.Transaction {
   return ccc.Transaction.from({
-    cellDeps: [lockDep(params.deployment)],
+    cellDeps: [lockDep(params.deployment), ...(params.udt?.cellDeps ?? [])],
     inputs: [
       {
         previousOutput: params.outPoint,
         since: SINCE_ABSOLUTE_TIMESTAMP | params.expirySeconds,
       },
     ],
-    outputs: [{ lock: params.refundLock, capacity: params.capacity - FEE_RESERVE }],
-    outputsData: ["0x"],
+    outputs: [
+      { lock: params.refundLock, capacity: params.capacity - FEE_RESERVE, ...(params.udt ? { type: params.udt.script } : {}) },
+    ],
+    outputsData: [params.udt ? udtData(params.udt.amount) : "0x"],
     witnesses: ["0x"],
   });
 }

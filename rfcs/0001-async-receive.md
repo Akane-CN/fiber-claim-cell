@@ -241,7 +241,7 @@ Receiver claims:     the claim cell has N_conf confirmations, and now ≤ T_clai
 
 ## Specification 5: LSP interface and state machine
 
-The interface is JSON-RPC 2.0 over HTTPS. Calls marked "receiver" MUST be signed with the key the receiver used at registration; the other two need no authentication.
+The interface is JSON-RPC 2.0 over HTTPS. Calls marked "receiver" MUST be signed with the key the receiver used at registration; the others need no authentication.
 
 | Method | Caller | Purpose |
 | --- | --- | --- |
@@ -249,6 +249,7 @@ The interface is JSON-RPC 2.0 over HTTPS. Calls marked "receiver" MUST be signed
 | `lsp_async_register` | Receiver | Registers the L1 lock script, the Fiber node public key (optional), the wake-up endpoint and the first batch of hashes; returns the receiver ID |
 | `lsp_async_add_hashes` | Receiver | Replenishes the hash pool |
 | `lsp_async_request_invoice` | Payer or receive page | Takes the receiver ID, amount, asset and memo; returns a Fiber invoice |
+| `lsp_async_payment_owner` | Anyone | Takes a payment hash; returns the receiver ID and L1 lock it was registered by, so that a payer can check whose preimage settles a payment before paying |
 | `lsp_async_list_pending` | Receiver | Lists pending payments: hash, amount, status, `E_in`; if a claim cell has been created, also its out point and `T_claim` |
 | `lsp_async_receive` | Receiver | Submits an invoice with the same hash, requesting path A |
 
