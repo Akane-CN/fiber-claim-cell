@@ -154,11 +154,13 @@ test("a waiting payment is returned once its claim window has closed", async () 
 test("anyone can ask whose a payment hash is, before paying an invoice locked by it", async () => {
   const { lsp } = await lspWith({});
   const { receiverId } = lsp.register({ lock: lock("44"), hashAlgorithm: "ckb_hash", hashes: [hash(700), hash(701)] });
-  const owner = lsp.paymentOwner(hash(701));
+  // The invoice a payer holds was issued for a hash: that hash names its receiver.
+  const { paymentHash } = await lsp.requestInvoice({ receiverId, amount: 300n * CKB });
+  const owner = lsp.paymentOwner(paymentHash);
   assert.equal(owner.receiverId, receiverId);
   assert.equal(owner.lockHash, lock("44").hash());
+  // A hash that backs no invoice yet, or was never registered, names no one.
+  const unused = paymentHash === hash(700) ? hash(701) : hash(700);
+  assert.throws(() => lsp.paymentOwner(unused), /unknown payment hash/);
   assert.throws(() => lsp.paymentOwner(hash(702)), /unknown payment hash/);
-  // A used hash still names its receiver: the invoice a payer holds was issued for it.
-  const { paymentHash } = await lsp.requestInvoice({ receiverId, amount: 300n * CKB });
-  assert.equal(lsp.paymentOwner(paymentHash).receiverId, receiverId);
 });

@@ -248,8 +248,8 @@ The interface is JSON-RPC 2.0 over HTTPS. Calls marked "receiver" MUST be signed
 | `lsp_async_get_info` | Anyone | Returns the fee rates, timing parameters, supported assets, the code hash of async-claim-lock, the LSP's refund lock, minimum amounts, and the capacity-fronting rate |
 | `lsp_async_register` | Receiver | Registers the L1 lock script, the Fiber node public key (optional), the wake-up endpoint and the first batch of hashes; returns the receiver ID |
 | `lsp_async_add_hashes` | Receiver | Replenishes the hash pool |
-| `lsp_async_request_invoice` | Payer or receive page | Takes the receiver ID, amount, asset and memo; returns a Fiber invoice |
-| `lsp_async_payment_owner` | Anyone | Takes a payment hash; returns the receiver ID and L1 lock it was registered by, so that a payer can check whose preimage settles a payment before paying |
+| `lsp_async_request_invoice` | Payer or receive page | Takes the receiver ID, amount, asset and memo; returns a Fiber invoice. Anonymous callers share a small cap of unpaid invoices per receiver, with a short expiry; the receiver itself, or a payer the LSP knows, authenticates to use the full cap |
+| `lsp_async_payment_owner` | Anyone | Takes the payment hash of an invoice the LSP issued; returns the receiver ID and L1 lock it was registered by, so that a payer can check whose preimage settles a payment before paying. Hashes not yet used for an invoice are not disclosed |
 | `lsp_async_list_pending` | Receiver | Lists pending payments: hash, amount, status, `E_in`; if a claim cell has been created, also its out point and `T_claim` |
 | `lsp_async_receive` | Receiver | Submits an invoice with the same hash, requesting path A |
 

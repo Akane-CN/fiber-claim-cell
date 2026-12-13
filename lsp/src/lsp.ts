@@ -124,8 +124,36 @@ export type LspConfig = {
   healthChecks?: (() => Promise<void>)[];
   /** Confirmations a refund needs before the incoming payment is released. Default 6. */
   refundConfirmations?: number;
-  /** Unpaid invoices one receiver may have outstanding. Default 32. */
+  /**
+   * Unpaid invoices one receiver may have outstanding. Default 32. Only
+   * requests authenticated as the receiver itself or as a payer listed in
+   * `payerKeyHashes` may use all of it; anonymous requests have their own,
+   * smaller cap (`maxAnonymousInvoicesPerReceiver`).
+   */
   maxOpenInvoicesPerReceiver?: number;
+  /**
+   * sha256 (0x-prefixed hex) of the API keys of known payers, for example a
+   * game operator that pays bounties. A request_invoice that carries one of
+   * these keys as its bearer token is not held to the anonymous cap.
+   */
+  payerKeyHashes?: string[];
+  /**
+   * Unpaid invoices anonymous payers may have outstanding for one receiver,
+   * counting invoices the node refused in the last
+   * `anonymousInvoiceExpirySeconds`. Default 4. A receiver id is easy to
+   * learn, so without this a stranger could fill the receiver's whole cap.
+   */
+  maxAnonymousInvoicesPerReceiver?: number;
+  /** How long an anonymous request's invoice stays payable. Default 600 (10 minutes). */
+  anonymousInvoiceExpirySeconds?: bigint;
+  /** Largest invoice amount, in shannons or UDT base units. Default 2^128 − 1. */
+  maxInvoiceAmount?: bigint;
+  /** Longest invoice description, in UTF-8 bytes. Default 512. */
+  maxDescriptionBytes?: number;
+  /** Most receivers the LSP will keep. Default 50,000. */
+  maxReceivers?: number;
+  /** FAILED payments are dropped from the state this many days after they failed. Default 30. */
+  pruneFailedAfterDays?: number;
   /** Unused hashes one receiver may have registered. Default 256. */
   maxFreeHashesPerReceiver?: number;
   /** How long an unpaid invoice stays payable. */
@@ -196,6 +224,10 @@ type PaymentRecord = {
   preimage?: Hex;
   settleCalled?: boolean;
   note?: string;
+  /** Requested without the receiver's or a known payer's key: held to the anonymous cap. */
+  anonymous?: boolean;
+  /** The node refused to issue the invoice: the hash is burned, no invoice exists. */
+  issueFailed?: boolean;
   history: { atMs: number; state: PaymentState; note?: string }[];
 };
 
@@ -218,6 +250,11 @@ export class LspError extends Error {}
 
 const ID_HEX_LEN = 32;
 const MAX_HASHES_PER_CALL = 64;
+const U128_MAX = (1n << 128n) - 1n;
+const sha256Hex = (s: string) => `0x${createHash("sha256").update(s).digest("hex")}`;
+/** An own property of a record keyed by untrusted strings ("__proto__" is not a receiver). */
+const own = <T>(record: Record<string, T>, key: string): T | undefined =>
+  typeof key === "string" && Object.hasOwn(record, key) ? record[key] : undefined;
 
 function sameString(a: string, b: string) {
   const x = Buffer.from(a);
@@ -354,7 +391,7 @@ export class AsyncReceiveLsp {
      * another device lands on the same record instead of creating a new one.
      */
     authHash?: Hex;
-  }) {
+  }, beforeCreate?: () => void) {
     const lock = ccc.Script.from(params.lock);
     if (params.hashAlgorithm !== "ckb_hash" && params.hashAlgorithm !== "sha256") {
       throw new LspError("hash_algorithm must be ckb_hash or sha256");
@@ -368,7 +405,7 @@ export class AsyncReceiveLsp {
     const id = params.authHash
       ? createHash("sha256").update(lock.hash()).update(params.authHash).digest("hex").slice(0, ID_HEX_LEN)
       : ccc.hexFrom(randomBytes(ID_HEX_LEN / 2)).slice(2);
-    const existing = this.state.receivers[id];
+    const existing = own(this.state.receivers, id);
     if (existing) {
       // Registering again only tells the caller where it stands. Adding
       // hashes to an existing record needs the token (add_hashes): otherwise
@@ -376,7 +413,13 @@ export class AsyncReceiveLsp {
       // the receiver cannot open.
       return { receiverId: id, token: "", registered: Object.keys(existing.hashes).length };
     }
+    const maxReceivers = this.config.maxReceivers ?? 50_000;
+    if (Object.keys(this.state.receivers).length >= maxReceivers) {
+      throw new LspError("this LSP is not taking new receivers");
+    }
     this.checkNewHashes(undefined, params.hashes);
+    // Only a registration that creates a receiver is rate-limited (the front end's per-address limit).
+    beforeCreate?.();
     const receiver: ReceiverRecord = {
       id,
       token: params.authHash ? "" : ccc.hexFrom(randomBytes(24)).slice(2),
@@ -447,15 +490,27 @@ export class AsyncReceiveLsp {
       .length;
   }
 
-  private authenticate(receiverId: string, token: string): ReceiverRecord {
-    const receiver = this.state.receivers[receiverId];
-    const ok =
-      !!receiver &&
+  /** Whether `token` is this receiver's own bearer token. */
+  private isReceiverToken(receiver: ReceiverRecord, token: string) {
+    return (
+      typeof token === "string" &&
       token !== "" &&
-      (receiver.authHash
-        ? sameString(`0x${createHash("sha256").update(token).digest("hex")}`, receiver.authHash)
-        : sameString(receiver.token, token));
-    if (!ok) {
+      (receiver.authHash ? sameString(sha256Hex(token), receiver.authHash) : sameString(receiver.token, token))
+    );
+  }
+
+  /** Whether `token` is one of the configured payer keys. */
+  private isPayerKey(token: string) {
+    if (typeof token !== "string" || token === "") {
+      return false;
+    }
+    const h = sha256Hex(token);
+    return (this.config.payerKeyHashes ?? []).some((k) => sameString(k.toLowerCase(), h));
+  }
+
+  private authenticate(receiverId: string, token: string): ReceiverRecord {
+    const receiver = own(this.state.receivers, receiverId);
+    if (!receiver || !this.isReceiverToken(receiver, token)) {
       throw new LspError("unknown receiver or bad token");
     }
     return receiver;
@@ -465,11 +520,13 @@ export class AsyncReceiveLsp {
    * Public: whose hash this is. A payer handed an invoice by a third party (for
    * example a game operator that holds a stake) can check, before paying, that
    * the payment can only be settled with the preimage of this receiver, whose
-   * lock is shown. Only hashes registered here are known.
+   * lock is shown. Only hashes that back an invoice issued here are known:
+   * an unused hash is not disclosed, so a hash seen elsewhere cannot be turned
+   * into a receiver id before it is used.
    */
   paymentOwner(paymentHash: string) {
-    const id = this.hashOwner.get(paymentHash as Hex);
-    const receiver = id === undefined ? undefined : this.state.receivers[id];
+    const payment = own(this.state.payments, paymentHash);
+    const receiver = payment && !payment.issueFailed && payment.invoice ? own(this.state.receivers, payment.receiverId) : undefined;
     if (!receiver) {
       throw new LspError("unknown payment hash");
     }
@@ -481,15 +538,46 @@ export class AsyncReceiveLsp {
     };
   }
 
-  /** Public: anyone who wants to pay the receiver asks for an invoice. */
-  async requestInvoice(params: { receiverId: string; amount: bigint; description?: string; udt?: ccc.ScriptLike }) {
+  /**
+   * Public: anyone who wants to pay the receiver asks for an invoice.
+   *
+   * `token`, when given, must be the receiver's own bearer token or a payer
+   * key listed in `payerKeyHashes`; such requests may use the receiver's whole
+   * open-invoice cap. Requests without one are anonymous: they share a small
+   * cap per receiver, and their invoices expire sooner.
+   */
+  async requestInvoice(params: { receiverId: string; amount: bigint; description?: string; udt?: ccc.ScriptLike; token?: string }) {
+    const c = this.config;
     const udt = params.udt === undefined ? undefined : this.findUdt(params.udt);
     if (params.udt !== undefined && !udt) {
       throw new LspError("this LSP does not accept that UDT");
     }
-    const receiver = this.state.receivers[params.receiverId];
+    const receiver = own(this.state.receivers, params.receiverId);
     if (!receiver) {
       throw new LspError("unknown receiver");
+    }
+    let anonymous = true;
+    if (params.token !== undefined && params.token !== "") {
+      if (this.isReceiverToken(receiver, params.token) || this.isPayerKey(params.token)) {
+        anonymous = false;
+      } else {
+        throw new LspError("bad token");
+      }
+    }
+    // Everything the node could refuse is checked before a hash is burned.
+    if (typeof params.amount !== "bigint") {
+      throw new LspError("amount must be an integer");
+    }
+    if ((udt ? udtNet(udt, params.amount, c.feePathA) : applyFee(params.amount, c.feePathA)) <= 0n) {
+      throw new LspError("amount does not cover the fee");
+    }
+    const maxAmount = c.maxInvoiceAmount !== undefined && c.maxInvoiceAmount < U128_MAX ? c.maxInvoiceAmount : U128_MAX;
+    if (params.amount > maxAmount) {
+      throw new LspError(`amount must be at most ${maxAmount}`);
+    }
+    const maxDescription = c.maxDescriptionBytes ?? 512;
+    if (params.description !== undefined && (typeof params.description !== "string" || Buffer.byteLength(params.description, "utf8") > maxDescription)) {
+      throw new LspError(`description must be a string of at most ${maxDescription} bytes`);
     }
     const paymentHash = (Object.keys(receiver.hashes) as Hex[]).find(
       (h) => receiver.hashes[h] === "free",
@@ -497,43 +585,68 @@ export class AsyncReceiveLsp {
     if (!paymentHash) {
       throw new LspError("receiver has no unused payment hashes");
     }
-    if ((udt ? udtNet(udt, params.amount, this.config.feePathA) : applyFee(params.amount, this.config.feePathA)) <= 0n) {
-      throw new LspError("amount does not cover the fee");
-    }
-    const open = Object.values(this.state.payments).filter(
-      (p) => p.receiverId === receiver.id && p.state === "OPEN",
-    ).length;
-    if (open >= (this.config.maxOpenInvoicesPerReceiver ?? 32)) {
+    const mine = Object.values(this.state.payments).filter((p) => p.receiverId === receiver.id);
+    const open = mine.filter((p) => p.state === "OPEN").length;
+    if (open >= (c.maxOpenInvoicesPerReceiver ?? 32)) {
       throw new LspError("this receiver has too many unpaid invoices; try again later");
     }
+    const anonymousExpiry = c.anonymousInvoiceExpirySeconds ?? 600n;
+    const expirySeconds = anonymous && anonymousExpiry < c.invoiceExpirySeconds ? anonymousExpiry : c.invoiceExpirySeconds;
+    if (anonymous) {
+      const since = Date.now() - Number(anonymousExpiry) * 1000;
+      const held = mine.filter(
+        (p) => p.anonymous && (p.state === "OPEN" || (p.issueFailed && p.createdAtMs > since)),
+      ).length;
+      if (held >= (c.maxAnonymousInvoicesPerReceiver ?? 4)) {
+        throw new LspError(
+          "this receiver has too many unpaid invoices from unauthenticated payers; try again later, or authenticate",
+        );
+      }
+    }
     // Burn the hash before talking to the node: a hash must never back two
-    // invoices, even if the call below fails.
+    // invoices, even if the call below fails (the node may have issued one
+    // whose answer was lost).
     receiver.hashes[paymentHash] = "used";
-    this.persist();
-
-    const { invoice_address } = await this.config.fiber.newHoldInvoice({
-      amount: params.amount,
-      paymentHash,
-      hashAlgorithm: receiver.hashAlgorithm,
-      currency: this.config.currency,
-      finalExpiryDeltaMs: this.config.dFinalMs,
-      expirySeconds: this.config.invoiceExpirySeconds,
-      description: params.description,
-      udtTypeScript: udt?.script,
-    });
     const payment: PaymentRecord = {
       paymentHash,
       receiverId: receiver.id,
       amount: params.amount.toString(),
       ...(udt ? { udt: plainScript(udt.script) as PaymentRecord["udt"] } : {}),
-      invoice: invoice_address,
+      invoice: "",
       state: "OPEN",
       createdAtMs: Date.now(),
+      ...(anonymous ? { anonymous: true } : {}),
       history: [{ atMs: Date.now(), state: "OPEN" }],
     };
+    let invoice: string;
+    // Recorded first, so that concurrent requests count it against the caps;
+    // busy keeps tick() off it until the node has answered.
     this.state.payments[paymentHash] = payment;
+    this.busy.add(paymentHash);
+    try {
+      this.persist();
+      ({ invoice_address: invoice } = await c.fiber.newHoldInvoice({
+        amount: params.amount,
+        paymentHash,
+        hashAlgorithm: receiver.hashAlgorithm,
+        currency: c.currency,
+        finalExpiryDeltaMs: c.dFinalMs,
+        expirySeconds,
+        description: params.description,
+        udtTypeScript: udt?.script,
+      }));
+    } catch (err) {
+      // No invoice to pay: a final FAILED record keeps the hash out of use and,
+      // for an anonymous request, counts against the anonymous cap for a while.
+      payment.issueFailed = true;
+      this.move(payment, "FAILED", `node refused the invoice: ${(err as Error).message}`);
+      throw new LspError("the node could not issue the invoice");
+    } finally {
+      this.busy.delete(paymentHash);
+    }
+    payment.invoice = invoice;
     this.persist();
-    return { invoice: invoice_address, paymentHash };
+    return { invoice, paymentHash };
   }
 
   listPending(receiverId: string, token: string): PendingPayment[] {
@@ -579,7 +692,7 @@ export class AsyncReceiveLsp {
   /** Path A: the receiver is online and hands over an invoice for the same hash. */
   async receive(receiverId: string, token: string, paymentHash: Hex, invoice: string) {
     const receiver = this.authenticate(receiverId, token);
-    const payment = this.state.payments[paymentHash];
+    const payment = own(this.state.payments, paymentHash);
     if (!payment || payment.receiverId !== receiver.id) {
       throw new LspError("unknown payment");
     }
@@ -682,6 +795,7 @@ export class AsyncReceiveLsp {
     }
     this.ticking = true;
     try {
+      this.pruneFailed();
       for (const payment of Object.values(this.state.payments)) {
         if (FINAL_STATES.includes(payment.state) || this.busy.has(payment.paymentHash)) {
           continue;
@@ -697,6 +811,27 @@ export class AsyncReceiveLsp {
       }
     } finally {
       this.ticking = false;
+    }
+  }
+
+  /**
+   * Drops FAILED payments some days after they failed, so that the state does
+   * not grow without bound. Their hashes stay marked used on the receiver, so
+   * none can back a second invoice.
+   */
+  private pruneFailed(now = Date.now()) {
+    const cutoff = now - (this.config.pruneFailedAfterDays ?? 30) * 86_400_000;
+    let pruned = 0;
+    for (const [hash, p] of Object.entries(this.state.payments)) {
+      const at = p.history.at(-1)?.atMs ?? p.createdAtMs;
+      if (p.state === "FAILED" && at < cutoff && !this.busy.has(hash as Hex)) {
+        delete this.state.payments[hash as Hex];
+        pruned++;
+      }
+    }
+    if (pruned > 0) {
+      this.persist();
+      this.log(`pruned ${pruned} failed payment(s)`);
     }
   }
 
@@ -720,6 +855,19 @@ export class AsyncReceiveLsp {
   }
 
   private async stepOpen(payment: PaymentRecord) {
+    if (!payment.invoice) {
+      // The process stopped while the node was issuing this invoice. If the
+      // node has it, carry on as usual; if not, nothing can be paid.
+      const known = await this.config.fiber.invoiceStatus(payment.paymentHash).then(
+        () => true,
+        () => false,
+      );
+      if (!known) {
+        payment.issueFailed = true;
+        this.move(payment, "FAILED", "the node has no invoice for this hash");
+        return;
+      }
+    }
     const status = await this.config.fiber.invoiceStatus(payment.paymentHash);
     if (status === "Open") {
       payment.lastUnpaidAtMs = Date.now(); // kept in memory; a restart falls back to an older, safer value

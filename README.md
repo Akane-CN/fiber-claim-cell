@@ -146,7 +146,14 @@ Two caveats:
 - The test signs with a raw private key. The code that connects a real wallet through CCC is written, but no wallet has actually been connected.
 - Recovery on another device works only for wallets whose signatures are deterministic. A passkey wallet signs differently each time, so its seed exists only in the current browser. See the RFC.
 
-The LSP-side module is a reference implementation, not a service ready to operate: it supports CKB payments only, keeps its state in a single JSON file, and does not rate-limit its interface by source.
+The LSP-side module is a reference implementation, not a service ready to operate: it keeps its state in a single JSON file, and apart from registrations it does not rate-limit its interface by source.
+
+Limits on the public methods (all in `LspConfig` unless noted):
+
+- `lsp_async_request_invoice` is public, but a caller may send a bearer token: the receiver's own token, or a payer key whose sha256 is listed in `payerKeyHashes`. Such requests may use the receiver's whole `maxOpenInvoicesPerReceiver` (default 32). Requests without a token are anonymous: together they may hold at most `maxAnonymousInvoicesPerReceiver` (default 4) unpaid invoices per receiver, and their invoices expire after `anonymousInvoiceExpirySeconds` (default 600). A wrong token is refused.
+- Amounts above `maxInvoiceAmount` (default 2^128 − 1) and descriptions longer than `maxDescriptionBytes` (default 512) are refused before a payment hash is used. If the node still refuses an invoice, its hash stays used and a `FAILED` record counts against the anonymous cap.
+- `lsp_async_payment_owner` answers only for hashes that back an invoice the LSP issued.
+- At most `maxReceivers` (default 50,000) receivers; `createLspServer(lsp, { registrationsPerClientPerHour })` (default 30) limits registrations per client address. `FAILED` payments are dropped after `pruneFailedAfterDays` (default 30).
 
 The script and the prototype have each had one round of internal review; see `docs/review-notes.md`. Neither has had a third-party audit. Do not use them on mainnet.
 

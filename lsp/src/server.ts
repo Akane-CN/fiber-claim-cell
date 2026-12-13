@@ -3,10 +3,13 @@
  *
  * Receiver methods take the receiver id as a parameter and the token issued at
  * registration as a bearer token. `lsp_async_get_info`,
- * `lsp_async_request_invoice` and `lsp_async_payment_owner` are public.
+ * `lsp_async_request_invoice` and `lsp_async_payment_owner` are public;
+ * `lsp_async_request_invoice` takes an optional bearer token (the receiver's
+ * own, or a payer key the LSP knows) that lifts it from the anonymous cap.
  *
- * The module bounds what one receiver can make it store. Limiting how often
- * one client may call is left to whatever the operator puts in front of it.
+ * The module bounds what one receiver can make it store, and this front end
+ * bounds how many receivers one client address may register per hour. Other
+ * per-client rate limits are left to whatever the operator puts in front of it.
  */
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { Hex } from "./fiber.js";
@@ -34,25 +37,65 @@ function readBody(request: IncomingMessage): Promise<string> {
   });
 }
 
-export function createLspServer(lsp: AsyncReceiveLsp): Server {
-  const methods: Record<string, (params: Params, token: string) => unknown> = {
+/** A JSON-RPC integer parameter (a decimal string or a safe integer). */
+function integer(v: unknown, name: string): bigint {
+  if ((typeof v === "string" && /^-?[0-9]{1,80}$/.test(v)) || (typeof v === "number" && Number.isSafeInteger(v))) {
+    return BigInt(v);
+  }
+  throw new LspError(`${name} must be an integer`);
+}
+
+export type LspServerOptions = {
+  /**
+   * New receivers one client address may register per hour. Default 30; 0 turns the limit off.
+   * Registering again an existing receiver (same lock and auth hash) is not counted.
+   */
+  registrationsPerClientPerHour?: number;
+  /** The client's address. Default: the socket's remote address (set this behind a proxy). */
+  clientAddress?: (request: IncomingMessage) => string;
+};
+
+export function createLspServer(lsp: AsyncReceiveLsp, options: LspServerOptions = {}): Server {
+  const perHour = options.registrationsPerClientPerHour ?? 30;
+  const registrations = new Map<string, number[]>();
+  const allowRegistration = (client: string) => {
+    if (perHour <= 0) {
+      return;
+    }
+    const now = Date.now();
+    const recent = (registrations.get(client) ?? []).filter((t) => now - t < 3_600_000);
+    if (recent.length >= perHour) {
+      registrations.set(client, recent);
+      throw new LspError("too many registrations from this address; try again later");
+    }
+    recent.push(now);
+    registrations.set(client, recent);
+    if (registrations.size > 10_000) {
+      for (const [k, v] of registrations) if (v.every((t) => now - t >= 3_600_000)) registrations.delete(k);
+    }
+  };
+  const methods: Record<string, (params: Params, token: string, client: string) => unknown> = {
     lsp_async_get_info: () => lsp.getInfo(),
-    lsp_async_register: (p) =>
-      lsp.register({
+    lsp_async_register: (p, _token, client) =>
+      lsp.register(
+        {
         lock: p.lock,
         nodePubkey: p.node_pubkey,
         wakeEndpoint: p.wake_endpoint,
         hashAlgorithm: p.hash_algorithm,
         hashes: p.hashes,
         authHash: p.auth_hash,
-      }),
+        },
+        () => allowRegistration(client),
+      ),
     lsp_async_add_hashes: (p, token) => lsp.addHashes(p.receiver_id, token, p.hashes),
-    lsp_async_request_invoice: (p) =>
+    lsp_async_request_invoice: (p, token) =>
       lsp.requestInvoice({
         receiverId: p.receiver_id,
-        amount: BigInt(p.amount),
+        amount: integer(p.amount, "amount"),
         description: p.description,
         udt: p.udt,
+        token,
       }),
     lsp_async_payment_owner: (p) => lsp.paymentOwner(p.payment_hash),
     lsp_async_list_pending: (p, token) => lsp.listPending(p.receiver_id, token),
@@ -85,14 +128,23 @@ export function createLspServer(lsp: AsyncReceiveLsp): Server {
         id?: unknown;
         method: string;
         params?: Params;
-      };
+      } | null;
+      if (typeof call !== "object" || call === null || Array.isArray(call)) {
+        return reply({ error: { code: -32600, message: "invalid request" } });
+      }
       id = call.id ?? null;
-      const handler = methods[call.method];
+      // Own properties only: "constructor" or "__proto__" are not methods.
+      const handler = typeof call.method === "string" && Object.hasOwn(methods, call.method) ? methods[call.method] : undefined;
       if (!handler) {
-        return reply({ error: { code: -32601, message: `unknown method ${call.method}` } });
+        return reply({ error: { code: -32601, message: `unknown method ${String(call.method).slice(0, 64)}` } });
+      }
+      const params = call.params ?? {};
+      if (typeof params !== "object" || params === null || Array.isArray(params)) {
+        return reply({ error: { code: -32602, message: "params must be an object" } });
       }
       const token = (request.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
-      reply({ result: await handler(call.params ?? {}, token) });
+      const client = options.clientAddress?.(request) ?? request.socket.remoteAddress ?? "unknown";
+      reply({ result: await handler(params, token, client) });
     } catch (err) {
       // Only the module's own errors are meant for callers; anything else may
       // carry details of the node behind it.
