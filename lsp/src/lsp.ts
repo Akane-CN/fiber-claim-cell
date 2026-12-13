@@ -53,7 +53,11 @@ export type Fee = { base: bigint; ppm: bigint };
  * A UDT the LSP accepts payments in (RFC 0001, the xUDT case). On path B the
  * LSP fronts the receiver's UDT cell and recovers it in UDT at `unitsPerCkb`,
  * the rate quoted to receivers in get_info. Fees in UDT are the path fee's
- * `ppm`, plus its `base` converted at the same rate.
+ * `ppm`, plus its `base` converted at the same rate. That is the LSP selling
+ * CKB for the UDT, so path B is open to a UDT payment only when its invoice was
+ * requested with a payer key (`payerKeyHashes`) or the receiver's own token;
+ * anonymous UDT invoices are not issued to receivers without a node, and go
+ * back to the payer if path A does not take them.
  */
 export type LspUdt = {
   name: string;
@@ -124,6 +128,13 @@ export type LspConfig = {
   healthChecks?: (() => Promise<void>)[];
   /** Confirmations a refund needs before the incoming payment is released. Default 6. */
   refundConfirmations?: number;
+  /**
+   * A claim-cell transaction the chain RPC does not know is only given up on
+   * (and another built for the same payment) once one of its inputs is shown
+   * spent by another transaction, committed with at least this many
+   * confirmations, seen twice at least a minute apart. Default 6.
+   */
+  abandonConfirmations?: number;
   /**
    * Unpaid invoices one receiver may have outstanding. Default 32. Only
    * requests authenticated as the receiver itself or as a payer listed in
@@ -216,6 +227,11 @@ type CellRecord = {
   signedTx?: Hex;
   /** UDT amount in the cell, for a UDT claim cell. */
   udtAmount?: string;
+  /**
+   * While the creation transaction is unknown to the node: another committed
+   * transaction seen spending one of its inputs, and when it was first seen.
+   */
+  conflict?: { txHash: Hex; firstSeenAtMs: number };
 };
 
 type PaymentRecord = {
@@ -254,6 +270,12 @@ type PaymentRecord = {
 type State = {
   receivers: Record<string, ReceiverRecord>;
   payments: Record<Hex, PaymentRecord>;
+  /**
+   * The used hashes of receivers dropped for being idle, by receiver id. They
+   * stay single use, and a receiver that registers again under the same id
+   * (same lock and auth hash) gets them back as its own used hashes.
+   */
+  retired?: Record<string, Hex[]>;
 };
 
 export type PendingPayment = {
@@ -274,7 +296,12 @@ const MAX_HASHES_PER_CALL = 64;
 const MAX_LOCK_ARGS_BYTES = 64;
 const MAX_WAKE_ENDPOINT_CHARS = 256;
 const DAY_MS = 86_400_000;
+/** A spend of a pending claim cell's input must be seen this far apart before the cell is given up. */
+const CONFLICT_RECHECK_MS = 60_000;
+/** Indexer entries read when looking for the spender of a claim-cell input. */
+const MAX_SPENDER_SEARCH = 1000;
 const U128_MAX = (1n << 128n) - 1n;
+const U64_MAX = (1n << 64n) - 1n;
 const sha256Hex = (s: string) => `0x${createHash("sha256").update(s).digest("hex")}`;
 /** An own property of a record keyed by untrusted strings ("__proto__" is not a receiver). */
 const own = <T>(record: Record<string, T>, key: string): T | undefined =>
@@ -317,6 +344,11 @@ export class AsyncReceiveLsp {
       receiver.activeAtMs ??= Date.now();
       for (const hash of Object.keys(receiver.hashes)) {
         this.hashOwner.set(hash, receiver.id);
+      }
+    }
+    for (const [id, hashes] of Object.entries(this.state.retired ?? {})) {
+      for (const hash of hashes) {
+        this.hashOwner.set(hash, id);
       }
     }
   }
@@ -454,9 +486,6 @@ export class AsyncReceiveLsp {
     if (Object.keys(this.state.receivers).length >= maxReceivers) {
       throw new LspError("this LSP is not taking new receivers");
     }
-    this.checkNewHashes(undefined, params.hashes);
-    // Only a registration that creates a receiver is rate-limited (the front end's per-address limit).
-    beforeCreate?.();
     const receiver: ReceiverRecord = {
       id,
       token: params.authHash ? "" : ccc.hexFrom(randomBytes(24)).slice(2),
@@ -468,7 +497,29 @@ export class AsyncReceiveLsp {
       hashes: {},
       activeAtMs: Date.now(),
     };
+    // A receiver dropped for being idle and registering again (same lock and
+    // auth hash, so the same id) gets back the hashes its payments used: its
+    // page re-sends its pool from the start, and those are skipped, not refused.
+    if (params.authHash) {
+      for (const hash of this.state.retired?.[id] ?? []) {
+        receiver.hashes[hash] = "used";
+      }
+      for (const p of Object.values(this.state.payments)) {
+        if (p.receiverId === id) {
+          receiver.hashes[p.paymentHash] = "used";
+        }
+      }
+    }
+    this.checkNewHashes(receiver, params.hashes);
+    // Only a registration that creates a receiver is rate-limited (the front end's per-address limit).
+    beforeCreate?.();
     this.state.receivers[receiver.id] = receiver;
+    if (this.state.retired?.[id]) {
+      delete this.state.retired[id];
+    }
+    for (const hash of Object.keys(receiver.hashes)) {
+      this.hashOwner.set(hash, id);
+    }
     this.addHashesTo(receiver, params.hashes);
     return {
       receiverId: receiver.id,
@@ -506,7 +557,7 @@ export class AsyncReceiveLsp {
       }
       fresh.add(hash);
     }
-    const free = receiver ? this.freeHashes(receiver.id) : 0;
+    const free = receiver ? Object.values(receiver.hashes).filter((s) => s === "free").length : 0;
     const limit = this.config.maxFreeHashesPerReceiver ?? 256;
     if (free + fresh.size > limit) {
       throw new LspError(`a receiver may hold at most ${limit} unused hashes`);
@@ -613,6 +664,15 @@ export class AsyncReceiveLsp {
       } else {
         throw new LspError("bad token");
       }
+    }
+    // On path B a UDT payment has the LSP front the receiver's cell in CKB, repaid
+    // in the UDT at `unitsPerCkb`: an exchange. It is offered only to the payers
+    // the LSP knows and to the receiver itself (a sale it asked for), never to
+    // anyone with some of the UDT. A receiver with no node is paid on path B only.
+    if (udt && anonymous && !receiver.nodePubkey) {
+      throw new LspError(
+        "this receiver is paid on chain, which for a UDT payment needs a known payer's key or the receiver's own token",
+      );
     }
     if (params.paymentHash !== undefined) {
       if (!byReceiver) {
@@ -906,8 +966,9 @@ export class AsyncReceiveLsp {
   /**
    * Drops receivers that have been idle for some days: no registration,
    * add_hashes or authenticated call, and no payment created or moved. A
-   * receiver with a payment still in progress is always kept. Payments of a
-   * dropped receiver stay, so their hashes stay used.
+   * receiver with a payment still in progress is always kept. Its used hashes
+   * are kept (`retired`), so they stay used, and a receiver that registers
+   * again under the same lock and auth hash is not refused for them.
    */
   private pruneIdleReceivers(now = Date.now()) {
     if (now - this.prunedIdleAtMs < 3_600_000) {
@@ -929,8 +990,18 @@ export class AsyncReceiveLsp {
       if (inProgress.has(id) || Math.max(r.activeAtMs ?? now, lastSeen.get(id) ?? 0) >= cutoff) {
         continue;
       }
-      for (const hash of Object.keys(r.hashes)) {
-        this.hashOwner.delete(hash);
+      // Unused hashes are released; used ones stay single use, kept under the
+      // receiver's id so that it can register again (see register()).
+      const used: Hex[] = [];
+      for (const [hash, s] of Object.entries(r.hashes) as [Hex, "free" | "used"][]) {
+        if (s === "used") {
+          used.push(hash);
+        } else {
+          this.hashOwner.delete(hash);
+        }
+      }
+      if (used.length > 0) {
+        (this.state.retired ??= {})[id] = used;
       }
       delete this.state.receivers[id];
       pruned++;
@@ -1035,7 +1106,10 @@ export class AsyncReceiveLsp {
       ({ capacity, receiverCapacity } = udtClaimCellCapacity(receiverLock, this.refundLock, udt.script));
       udtAmount = udtNet(udt, amount, c.feePathB) - toUdt(udt, receiverCapacity);
       // The receiver's lock sets how much CKB is fronted, repaid only in the UDT.
-      pathBOpen = udtAmount > 0n && inTime && receiverCapacity <= (c.maxFrontedCapacity ?? 300n * CKB_SHANNONS);
+      // Fronted only for an invoice a known payer or the receiver itself asked
+      // for (see requestInvoice): an anonymous one goes back if path A does not take it.
+      pathBOpen =
+        !payment.anonymous && udtAmount > 0n && inTime && receiverCapacity <= (c.maxFrontedCapacity ?? 300n * CKB_SHANNONS);
     } else {
       receiverCapacity = applyFee(amount, c.feePathB);
       capacity = ckbClaimCellCapacity(receiverCapacity, this.refundLock).capacity;
@@ -1138,33 +1212,122 @@ export class AsyncReceiveLsp {
     const cell = payment.cell!;
     const tx = await c.client.getTransaction(cell.txHash);
     if (tx?.status === "committed") {
+      delete cell.conflict;
       this.move(payment, "CELL_LIVE");
       return;
     }
     if (tx && tx.status !== "rejected" && tx.status !== "unknown") {
+      this.clearConflict(cell);
       return; // in the pool
     }
     if (!cell.signedTx) {
       return;
     }
-    // The node does not have the transaction. It can only be given up on once
-    // it can never confirm, which is when one of its inputs has been spent by
-    // something else; otherwise a second claim cell could end up next to it.
+    // The node does not have the transaction. That alone says nothing: a node
+    // that is behind (or another backend behind a load balancer) answers
+    // "unknown" for the transaction and for its inputs, and ccc returns a cell
+    // it calls "unknown" as undefined, just as a dead one. The transaction is
+    // only given up on once it can never confirm: one of its inputs spent by
+    // another transaction that is committed and buried, seen so twice a while
+    // apart. Otherwise a second claim cell could end up next to it, and one
+    // preimage would open both.
     const signed = ccc.Transaction.fromBytes(cell.signedTx);
-    for (const input of signed.inputs) {
-      if (!(await c.client.getCellLive(input.previousOutput, false, false))) {
-        const again = await c.client.getTransaction(cell.txHash);
-        if (again?.status === "committed") {
-          this.move(payment, "CELL_LIVE");
-          return;
-        }
-        payment.cell = undefined;
-        this.move(payment, "HELD", "claim cell transaction can no longer confirm");
+    const spent = await this.spentElsewhere(signed, cell.txHash);
+    if (spent === "self") {
+      delete cell.conflict;
+      this.move(payment, "CELL_LIVE", "claim cell transaction found committed by the indexer");
+      return;
+    }
+    if (spent) {
+      const need = BigInt(c.abandonConfirmations ?? 6);
+      if (spent.confirmations < need) {
+        return; // not buried yet: wait, and do not send the transaction again
+      }
+      const now = Date.now();
+      if (cell.conflict?.txHash !== spent.txHash) {
+        cell.conflict = { txHash: spent.txHash, firstSeenAtMs: now };
+        this.persist();
+        this.log(`${payment.paymentHash.slice(0, 10)}… claim cell input spent by ${spent.txHash}; looking again before giving up`);
         return;
       }
+      if (now - cell.conflict.firstSeenAtMs < CONFLICT_RECHECK_MS) {
+        return;
+      }
+      payment.cell = undefined;
+      this.move(payment, "HELD", `claim cell transaction can no longer confirm: an input was spent in ${spent.txHash}`);
+      return;
     }
-    await this.broadcastClaimCell(cell);
-    this.log(`${payment.paymentHash.slice(0, 10)}… claim cell transaction sent again`);
+    this.clearConflict(cell);
+    // Nothing shows it cannot confirm: keep waiting, and make sure the node has it.
+    try {
+      await this.broadcastClaimCell(cell);
+      this.log(`${payment.paymentHash.slice(0, 10)}… claim cell transaction sent again`);
+    } catch (err) {
+      // A node that is behind may not know the inputs yet; this is not a reason to give up.
+      this.log(`${payment.paymentHash.slice(0, 10)}… claim cell transaction not taken by the node: ${(err as Error).message}`);
+    }
+  }
+
+  private clearConflict(cell: CellRecord) {
+    if (cell.conflict) {
+      delete cell.conflict;
+      this.persist();
+    }
+  }
+
+  /**
+   * Whether an input of `tx` has been spent by a committed transaction, read
+   * from the indexer (only committed transactions are indexed): "self" if that
+   * transaction is `tx` itself, the other transaction and its confirmations if
+   * not, undefined if no such spend is found. Never inferred from a cell being
+   * absent.
+   */
+  private async spentElsewhere(
+    tx: ccc.Transaction,
+    txHash: Hex,
+  ): Promise<"self" | { txHash: Hex; confirmations: bigint } | undefined> {
+    const c = this.config;
+    for (const input of tx.inputs) {
+      const outPoint = input.previousOutput;
+      const prev = await c.client.getCell(outPoint).catch(() => undefined);
+      const lock = prev?.cellOutput.lock ?? this.refundLock;
+      // The spend comes after the cell was made: search from that block on when it is known.
+      const made = await c.client.getTransaction(outPoint.txHash).catch(() => undefined);
+      const from = made?.status === "committed" && made.blockNumber !== undefined ? made.blockNumber : undefined;
+      let seen = 0;
+      for await (const entry of c.client.findTransactions(
+        {
+          script: lock,
+          scriptType: "lock",
+          scriptSearchMode: "exact",
+          ...(from !== undefined ? { filter: { blockRange: [from, U64_MAX] as [bigint, bigint] } } : {}),
+        },
+        "desc",
+      )) {
+        if (++seen > MAX_SPENDER_SEARCH) {
+          break;
+        }
+        if (!("isInput" in entry) || !entry.isInput) {
+          continue;
+        }
+        const spending = await c.client.getTransaction(entry.txHash);
+        if (spending?.status !== "committed" || spending.blockNumber === undefined) {
+          continue;
+        }
+        const spentHere = spending.transaction.inputs.some(
+          (i) => i.previousOutput.txHash === outPoint.txHash && i.previousOutput.index === outPoint.index,
+        );
+        if (!spentHere) {
+          continue;
+        }
+        if (entry.txHash === txHash) {
+          return "self";
+        }
+        const tip = (await c.client.getTipHeader()).number;
+        return { txHash: entry.txHash, confirmations: tip - spending.blockNumber + 1n };
+      }
+    }
+    return undefined;
   }
 
   private exposed(filter: (p: PaymentRecord) => boolean = () => true): PaymentRecord[] {
