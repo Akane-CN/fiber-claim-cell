@@ -146,6 +146,24 @@ export type LspConfig = {
   maxAnonymousInvoicesPerReceiver?: number;
   /** How long an anonymous request's invoice stays payable. Default 600 (10 minutes). */
   anonymousInvoiceExpirySeconds?: bigint;
+  /**
+   * Invoices anonymous payers may get for one receiver in 24 hours, paid or
+   * not. Default 16. Each one uses up one of the receiver's hashes, so without
+   * this a stranger could burn them all, a few at a time.
+   */
+  maxAnonymousInvoicesPerReceiverPerDay?: number;
+  /**
+   * Most CKB, in shannons, a UDT claim cell may front for the receiver's own
+   * cell (its receiver capacity, which the receiver repays in the UDT). It
+   * grows with the receiver's lock. Default 300 CKB.
+   */
+  maxFrontedCapacity?: bigint;
+  /**
+   * Receivers with no payment in progress and no activity (registration,
+   * add_hashes, an authenticated call, a payment) for this many days are
+   * dropped. Default 90.
+   */
+  pruneIdleReceiversAfterDays?: number;
   /** Largest invoice amount, in shannons or UDT base units. Default 2^128 − 1. */
   maxInvoiceAmount?: bigint;
   /** Longest invoice description, in UTF-8 bytes. Default 512. */
@@ -182,6 +200,8 @@ type ReceiverRecord = {
   wakeEndpoint?: string;
   hashAlgorithm: HashAlgorithm;
   hashes: Record<Hex, "free" | "used">;
+  /** The receiver's last registration, add_hashes or authenticated call. */
+  activeAtMs?: number;
 };
 
 type CellRecord = {
@@ -250,6 +270,10 @@ export class LspError extends Error {}
 
 const ID_HEX_LEN = 32;
 const MAX_HASHES_PER_CALL = 64;
+/** A receiver's lock args: the LSP fronts a cell under that lock on path B, so its size is bounded. */
+const MAX_LOCK_ARGS_BYTES = 64;
+const MAX_WAKE_ENDPOINT_CHARS = 256;
+const DAY_MS = 86_400_000;
 const U128_MAX = (1n << 128n) - 1n;
 const sha256Hex = (s: string) => `0x${createHash("sha256").update(s).digest("hex")}`;
 /** An own property of a record keyed by untrusted strings ("__proto__" is not a receiver). */
@@ -281,12 +305,16 @@ export class AsyncReceiveLsp {
   private busy = new Set<Hex>();
   /** Every registered hash → its receiver, for the single-use check. */
   private hashOwner = new Map<string, string>();
+  /** When idle receivers were last looked for (at most hourly). */
+  private prunedIdleAtMs = 0;
 
   constructor(private readonly config: LspConfig) {
     if (existsSync(config.statePath)) {
       this.state = JSON.parse(readFileSync(config.statePath, "utf8")) as State;
     }
     for (const receiver of Object.values(this.state.receivers)) {
+      // Records from before activity was tracked count from now.
+      receiver.activeAtMs ??= Date.now();
       for (const hash of Object.keys(receiver.hashes)) {
         this.hashOwner.set(hash, receiver.id);
       }
@@ -402,6 +430,13 @@ export class AsyncReceiveLsp {
     if (params.nodePubkey !== undefined && !/^[0-9a-f]{66}$/.test(params.nodePubkey)) {
       throw new LspError("node_pubkey must be a 33-byte compressed public key in hex");
     }
+    // Path B fronts a cell under this lock, and the record is kept: both are bounded.
+    if (ccc.bytesFrom(lock.args).length > MAX_LOCK_ARGS_BYTES) {
+      throw new LspError(`lock args must be at most ${MAX_LOCK_ARGS_BYTES} bytes`);
+    }
+    if (params.wakeEndpoint !== undefined && (typeof params.wakeEndpoint !== "string" || params.wakeEndpoint.length > MAX_WAKE_ENDPOINT_CHARS)) {
+      throw new LspError(`wake_endpoint must be a string of at most ${MAX_WAKE_ENDPOINT_CHARS} characters`);
+    }
     const id = params.authHash
       ? createHash("sha256").update(lock.hash()).update(params.authHash).digest("hex").slice(0, ID_HEX_LEN)
       : ccc.hexFrom(randomBytes(ID_HEX_LEN / 2)).slice(2);
@@ -411,6 +446,8 @@ export class AsyncReceiveLsp {
       // hashes to an existing record needs the token (add_hashes): otherwise
       // anyone who saw the first registration could fill the pool with hashes
       // the receiver cannot open.
+      existing.activeAtMs = Date.now();
+      this.persist();
       return { receiverId: id, token: "", registered: Object.keys(existing.hashes).length };
     }
     const maxReceivers = this.config.maxReceivers ?? 50_000;
@@ -429,6 +466,7 @@ export class AsyncReceiveLsp {
       wakeEndpoint: params.wakeEndpoint,
       hashAlgorithm: params.hashAlgorithm,
       hashes: {},
+      activeAtMs: Date.now(),
     };
     this.state.receivers[receiver.id] = receiver;
     this.addHashesTo(receiver, params.hashes);
@@ -441,6 +479,7 @@ export class AsyncReceiveLsp {
 
   addHashes(receiverId: string, token: string, hashes: Hex[]) {
     const receiver = this.authenticate(receiverId, token);
+    receiver.activeAtMs = Date.now();
     this.addHashesTo(receiver, hashes);
     return {
       free: this.freeHashes(receiverId),
@@ -513,6 +552,11 @@ export class AsyncReceiveLsp {
     if (!receiver || !this.isReceiverToken(receiver, token)) {
       throw new LspError("unknown receiver or bad token");
     }
+    // Kept alive by its own calls; written at most once a day.
+    if (Date.now() - (receiver.activeAtMs ?? 0) > DAY_MS) {
+      receiver.activeAtMs = Date.now();
+      this.persist();
+    }
     return receiver;
   }
 
@@ -522,7 +566,9 @@ export class AsyncReceiveLsp {
    * the payment can only be settled with the preimage of this receiver, whose
    * lock is shown. Only hashes that back an invoice issued here are known:
    * an unused hash is not disclosed, so a hash seen elsewhere cannot be turned
-   * into a receiver id before it is used.
+   * into a receiver id before it is used. The receiver id is not disclosed
+   * either: whoever saw an invoice could otherwise ask for invoices in the
+   * receiver's name and use up its hashes.
    */
   paymentOwner(paymentHash: string) {
     const payment = own(this.state.payments, paymentHash);
@@ -531,7 +577,6 @@ export class AsyncReceiveLsp {
       throw new LspError("unknown payment hash");
     }
     return {
-      receiverId: receiver.id,
       lock: receiver.lock,
       lockHash: ccc.Script.from(receiver.lock).hash(),
       hashAlgorithm: receiver.hashAlgorithm,
@@ -544,9 +589,12 @@ export class AsyncReceiveLsp {
    * `token`, when given, must be the receiver's own bearer token or a payer
    * key listed in `payerKeyHashes`; such requests may use the receiver's whole
    * open-invoice cap. Requests without one are anonymous: they share a small
-   * cap per receiver, and their invoices expire sooner.
+   * cap per receiver and a daily budget, and their invoices expire sooner.
+   *
+   * `paymentHash`, when given, picks which of the receiver's unused hashes
+   * backs the invoice. Only the receiver itself (its own token) may choose.
    */
-  async requestInvoice(params: { receiverId: string; amount: bigint; description?: string; udt?: ccc.ScriptLike; token?: string }) {
+  async requestInvoice(params: { receiverId: string; amount: bigint; description?: string; udt?: ccc.ScriptLike; token?: string; paymentHash?: Hex }) {
     const c = this.config;
     const udt = params.udt === undefined ? undefined : this.findUdt(params.udt);
     if (params.udt !== undefined && !udt) {
@@ -557,11 +605,24 @@ export class AsyncReceiveLsp {
       throw new LspError("unknown receiver");
     }
     let anonymous = true;
+    let byReceiver = false;
     if (params.token !== undefined && params.token !== "") {
-      if (this.isReceiverToken(receiver, params.token) || this.isPayerKey(params.token)) {
+      byReceiver = this.isReceiverToken(receiver, params.token);
+      if (byReceiver || this.isPayerKey(params.token)) {
         anonymous = false;
       } else {
         throw new LspError("bad token");
+      }
+    }
+    if (params.paymentHash !== undefined) {
+      if (!byReceiver) {
+        throw new LspError("only the receiver itself may choose the payment hash");
+      }
+      if (typeof params.paymentHash !== "string" || !/^0x[0-9a-f]{64}$/.test(params.paymentHash)) {
+        throw new LspError("payment hash must be 32 bytes of lower-case hex");
+      }
+      if (!Object.hasOwn(receiver.hashes, params.paymentHash) || receiver.hashes[params.paymentHash] !== "free") {
+        throw new LspError("that payment hash is not an unused hash of this receiver");
       }
     }
     // Everything the node could refuse is checked before a hash is burned.
@@ -579,7 +640,7 @@ export class AsyncReceiveLsp {
     if (params.description !== undefined && (typeof params.description !== "string" || Buffer.byteLength(params.description, "utf8") > maxDescription)) {
       throw new LspError(`description must be a string of at most ${maxDescription} bytes`);
     }
-    const paymentHash = (Object.keys(receiver.hashes) as Hex[]).find(
+    const paymentHash = params.paymentHash ?? (Object.keys(receiver.hashes) as Hex[]).find(
       (h) => receiver.hashes[h] === "free",
     );
     if (!paymentHash) {
@@ -600,6 +661,12 @@ export class AsyncReceiveLsp {
       if (held >= (c.maxAnonymousInvoicesPerReceiver ?? 4)) {
         throw new LspError(
           "this receiver has too many unpaid invoices from unauthenticated payers; try again later, or authenticate",
+        );
+      }
+      const today = mine.filter((p) => p.anonymous && p.createdAtMs > Date.now() - DAY_MS).length;
+      if (today >= (c.maxAnonymousInvoicesPerReceiverPerDay ?? 16)) {
+        throw new LspError(
+          "this receiver has had today's invoices for unauthenticated payers; try again tomorrow, or authenticate",
         );
       }
     }
@@ -796,6 +863,7 @@ export class AsyncReceiveLsp {
     this.ticking = true;
     try {
       this.pruneFailed();
+      this.pruneIdleReceivers();
       for (const payment of Object.values(this.state.payments)) {
         if (FINAL_STATES.includes(payment.state) || this.busy.has(payment.paymentHash)) {
           continue;
@@ -832,6 +900,44 @@ export class AsyncReceiveLsp {
     if (pruned > 0) {
       this.persist();
       this.log(`pruned ${pruned} failed payment(s)`);
+    }
+  }
+
+  /**
+   * Drops receivers that have been idle for some days: no registration,
+   * add_hashes or authenticated call, and no payment created or moved. A
+   * receiver with a payment still in progress is always kept. Payments of a
+   * dropped receiver stay, so their hashes stay used.
+   */
+  private pruneIdleReceivers(now = Date.now()) {
+    if (now - this.prunedIdleAtMs < 3_600_000) {
+      return;
+    }
+    this.prunedIdleAtMs = now;
+    const cutoff = now - (this.config.pruneIdleReceiversAfterDays ?? 90) * DAY_MS;
+    const lastSeen = new Map<string, number>();
+    const inProgress = new Set<string>();
+    for (const p of Object.values(this.state.payments)) {
+      const at = Math.max(p.createdAtMs, p.history.at(-1)?.atMs ?? 0);
+      lastSeen.set(p.receiverId, Math.max(lastSeen.get(p.receiverId) ?? 0, at));
+      if (!FINAL_STATES.includes(p.state) || this.busy.has(p.paymentHash)) {
+        inProgress.add(p.receiverId);
+      }
+    }
+    let pruned = 0;
+    for (const [id, r] of Object.entries(this.state.receivers)) {
+      if (inProgress.has(id) || Math.max(r.activeAtMs ?? now, lastSeen.get(id) ?? 0) >= cutoff) {
+        continue;
+      }
+      for (const hash of Object.keys(r.hashes)) {
+        this.hashOwner.delete(hash);
+      }
+      delete this.state.receivers[id];
+      pruned++;
+    }
+    if (pruned > 0) {
+      this.persist();
+      this.log(`pruned ${pruned} idle receiver(s)`);
     }
   }
 
@@ -928,7 +1034,8 @@ export class AsyncReceiveLsp {
       // UDT, at the quoted rate, out of the payment.
       ({ capacity, receiverCapacity } = udtClaimCellCapacity(receiverLock, this.refundLock, udt.script));
       udtAmount = udtNet(udt, amount, c.feePathB) - toUdt(udt, receiverCapacity);
-      pathBOpen = udtAmount > 0n && inTime;
+      // The receiver's lock sets how much CKB is fronted, repaid only in the UDT.
+      pathBOpen = udtAmount > 0n && inTime && receiverCapacity <= (c.maxFrontedCapacity ?? 300n * CKB_SHANNONS);
     } else {
       receiverCapacity = applyFee(amount, c.feePathB);
       capacity = ckbClaimCellCapacity(receiverCapacity, this.refundLock).capacity;

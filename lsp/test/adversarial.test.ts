@@ -169,7 +169,7 @@ test("refuses: lsp_async_payment_owner names only hashes that back an issued inv
   const { receiverId } = victim(lsp);
   const { paymentHash } = await lsp.requestInvoice({ receiverId, amount: 250n * CKB });
   // A payer holding the invoice can check whose it is.
-  assert.equal(lsp.paymentOwner(paymentHash).receiverId, receiverId);
+  assert.equal(lsp.paymentOwner(paymentHash).lockHash, lock("11").hash());
   // A registered hash that backs no invoice yet tells nothing.
   assert.throws(() => lsp.paymentOwner(hash(0x1000 + 63)), /unknown payment hash/);
   // Nor does a hash the node refused to issue an invoice for.

@@ -5,7 +5,9 @@
  * registration as a bearer token. `lsp_async_get_info`,
  * `lsp_async_request_invoice` and `lsp_async_payment_owner` are public;
  * `lsp_async_request_invoice` takes an optional bearer token (the receiver's
- * own, or a payer key the LSP knows) that lifts it from the anonymous cap.
+ * own, or a payer key the LSP knows) that lifts it from the anonymous cap;
+ * with the receiver's own token it may also name which of the receiver's
+ * unused hashes to use (`payment_hash`).
  *
  * The module bounds what one receiver can make it store, and this front end
  * bounds how many receivers one client address may register per hour. Other
@@ -96,6 +98,7 @@ export function createLspServer(lsp: AsyncReceiveLsp, options: LspServerOptions 
         description: p.description,
         udt: p.udt,
         token,
+        paymentHash: p.payment_hash,
       }),
     lsp_async_payment_owner: (p) => lsp.paymentOwner(p.payment_hash),
     lsp_async_list_pending: (p, token) => lsp.listPending(p.receiver_id, token),

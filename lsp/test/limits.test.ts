@@ -157,7 +157,7 @@ test("anyone can ask whose a payment hash is, before paying an invoice locked by
   // The invoice a payer holds was issued for a hash: that hash names its receiver.
   const { paymentHash } = await lsp.requestInvoice({ receiverId, amount: 300n * CKB });
   const owner = lsp.paymentOwner(paymentHash);
-  assert.equal(owner.receiverId, receiverId);
+  assert.equal("receiverId" in owner, false, "the receiver id is not disclosed");
   assert.equal(owner.lockHash, lock("44").hash());
   // A hash that backs no invoice yet, or was never registered, names no one.
   const unused = paymentHash === hash(700) ? hash(701) : hash(700);

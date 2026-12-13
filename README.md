@@ -150,10 +150,13 @@ The LSP-side module is a reference implementation, not a service ready to operat
 
 Limits on the public methods (all in `LspConfig` unless noted):
 
-- `lsp_async_request_invoice` is public, but a caller may send a bearer token: the receiver's own token, or a payer key whose sha256 is listed in `payerKeyHashes`. Such requests may use the receiver's whole `maxOpenInvoicesPerReceiver` (default 32). Requests without a token are anonymous: together they may hold at most `maxAnonymousInvoicesPerReceiver` (default 4) unpaid invoices per receiver, and their invoices expire after `anonymousInvoiceExpirySeconds` (default 600). A wrong token is refused.
+- `lsp_async_request_invoice` is public, but a caller may send a bearer token: the receiver's own token, or a payer key whose sha256 is listed in `payerKeyHashes`. Such requests may use the receiver's whole `maxOpenInvoicesPerReceiver` (default 32). Requests without a token are anonymous: together they may hold at most `maxAnonymousInvoicesPerReceiver` (default 4) unpaid invoices per receiver, may get at most `maxAnonymousInvoicesPerReceiverPerDay` (default 16) per receiver in 24 hours, and their invoices expire after `anonymousInvoiceExpirySeconds` (default 600). A wrong token is refused.
+- `lsp_async_request_invoice` takes an optional `payment_hash`: with the receiver's own bearer token (not a payer key, not anonymous), the invoice is made on that hash, which must be one of the receiver's registered, unused hashes. Anything else is refused and no hash is used.
 - Amounts above `maxInvoiceAmount` (default 2^128 − 1) and descriptions longer than `maxDescriptionBytes` (default 512) are refused before a payment hash is used. If the node still refuses an invoice, its hash stays used and a `FAILED` record counts against the anonymous cap.
-- `lsp_async_payment_owner` answers only for hashes that back an invoice the LSP issued.
-- At most `maxReceivers` (default 50,000) receivers; `createLspServer(lsp, { registrationsPerClientPerHour })` (default 30) limits registrations per client address. `FAILED` payments are dropped after `pruneFailedAfterDays` (default 30).
+- `lsp_async_payment_owner` answers only for hashes that back an invoice the LSP issued, and returns the lock, not the receiver id.
+- A registration's lock args are at most 64 bytes and its `wake_endpoint` at most 256 characters. On path B a UDT claim cell fronts at most `maxFrontedCapacity` (default 300 CKB) for the receiver's own cell; past that the payment is not sent on chain.
+- At most `maxReceivers` (default 50,000) receivers; `createLspServer(lsp, { registrationsPerClientPerHour })` (default 30) limits registrations per client address. `FAILED` payments are dropped after `pruneFailedAfterDays` (default 30). Receivers with no payment in progress and no activity (registration, add_hashes, an authenticated call, a payment) for `pruneIdleReceiversAfterDays` (default 90) are dropped.
+- `maxExposure`, `maxExposurePerReceiver` and `maxExposurePerPeer` (no default) bound the CKB out in claim cells; set them when running an LSP.
 
 The script and the prototype have each had one round of internal review; see `docs/review-notes.md`. Neither has had a third-party audit. Do not use them on mainnet.
 
