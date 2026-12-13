@@ -352,3 +352,44 @@ test("refuses: a stranger getting a victim's receiver pruned early, or registeri
   await lsp.requestInvoice({ receiverId: reg.receiverId, amount: 300n * EMB, udt: COIN, token: "victim-token-2", paymentHash: hash(0xb1) });
   assert.throws(() => lsp.register({ lock: lock("66"), hashAlgorithm: "ckb_hash", hashes: [hash(0xb1)] }), /already registered/);
 });
+
+test("refuses: a stale cell in the LSP's wallet view (spent elsewhere, still 'live' to its client) keeping a payment rebuilding the same refused claim cell forever; control: the next build leaves it out and goes through", async () => {
+  const c = chain();
+  // S was spent by another wallet using the LSP's key; this client's view (its cache) still calls it live.
+  const s = c.give(1000n * CKB);
+  c.give(1000n * CKB);
+  const opHex = (op: ccc.OutPoint) => ccc.hexFrom(ccc.bytesConcat(op.txHash, ccc.numLeToBytes(op.index, 4)));
+  const marked = new Set<string>();
+  const client = c.client as unknown as Record<string, unknown>;
+  const send = client.sendTransaction as (tx: ccc.TransactionLike) => Promise<string>;
+  client.sendTransaction = async (tx: ccc.TransactionLike) => {
+    const t = ccc.Transaction.from(tx);
+    if (t.inputs.some((i) => key(i.previousOutput) === key(s.outPoint))) {
+      throw new Error(`Client request error TransactionFailedToResolve: Resolve failed Unknown(OutPoint(${opHex(s.outPoint)}))`);
+    }
+    return send(tx);
+  };
+  client.cache = { markUnusable: async (op: ccc.OutPointLike) => void marked.add(key(ccc.OutPoint.from(op))) };
+  // As ccc's cache does: a cell marked unusable is no longer offered to the wallet.
+  const signer = c.signer as unknown as { findCells: (f: object) => AsyncGenerator<ccc.Cell> };
+  const find = signer.findCells.bind(c.signer);
+  signer.findCells = async function* (f: object) {
+    for await (const cell of find(f)) if (!marked.has(key(cell.outPoint))) yield cell;
+  };
+
+  const { lsp, node } = await lspWith(c);
+  const { receiverId } = lsp.register({ lock: lock("13"), hashAlgorithm: "ckb_hash", hashes: [hash(0x53)] });
+  const { paymentHash } = await lsp.requestInvoice({ receiverId, amount: 300n * CKB });
+  node.pay(paymentHash);
+  await lsp.tick(); // OPEN → HELD
+  await lsp.tick(); // HELD → a claim cell spending S, refused on its first send
+  const p = lsp.getPayment(paymentHash);
+  assert.equal(p.state, "HELD", "the refused transaction is dropped, not kept pending");
+  assert.equal(p.cell, undefined);
+  assert.ok(marked.has(key(s.outPoint)), "the stale cell is forgotten");
+  // Control: the next build leaves S out and is accepted.
+  await lsp.tick();
+  assert.equal(p.state, "CELL_PENDING");
+  assert.ok(!ccc.Transaction.fromBytes(p.cell!.signedTx!).inputs.some((i) => key(i.previousOutput) === key(s.outPoint)));
+  assert.equal(claimCellsFor(c.sent, paymentHash).length, 1, "one claim cell reached the node");
+});

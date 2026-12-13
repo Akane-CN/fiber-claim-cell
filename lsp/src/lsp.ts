@@ -1193,7 +1193,19 @@ export class AsyncReceiveLsp {
     // hash, and a restart sends this same transaction again rather than
     // building another one.
     this.move(payment, "CELL_PENDING", `claim cell ${txHash}`);
-    await this.broadcastClaimCell(payment.cell);
+    try {
+      await this.broadcastClaimCell(payment.cell);
+    } catch (err) {
+      // The node cannot resolve an input of this new transaction: the client's cache still holds a
+      // cell that was spent elsewhere (say by another wallet using the same key). The transaction was
+      // refused on its first send, so it is in no pool and can never confirm: drop it, forget the
+      // stale cell, and build again next tick. Any other error leaves it pending, to be sent again.
+      const stale = unresolvedOutPoint(err);
+      if (!stale) throw err;
+      await c.client.cache.markUnusable(stale);
+      delete payment.cell;
+      this.move(payment, "HELD", `claim cell ${txHash} refused: input ${stale.txHash}:${stale.index} is not live; building again`);
+    }
   }
 
   private async broadcastClaimCell(cell: CellRecord) {
@@ -1537,4 +1549,12 @@ export class AsyncReceiveLsp {
       this.move(payment, "SETTLED");
     }
   }
+}
+
+/** The out point a node could not resolve ("TransactionFailedToResolve … Unknown(OutPoint(0x…))"), if that is the error. */
+export function unresolvedOutPoint(err: unknown): { txHash: ccc.Hex; index: number } | undefined {
+  const m = /TransactionFailedToResolve[\s\S]*?(?:Unknown|Dead)\(OutPoint\((0x[0-9a-f]{72})\)\)/i.exec(String((err as Error)?.message ?? err));
+  if (!m) return undefined;
+  const bytes = ccc.bytesFrom(m[1]);
+  return { txHash: ccc.hexFrom(bytes.slice(0, 32)), index: Number(ccc.numLeFromBytes(bytes.slice(32, 36))) };
 }
