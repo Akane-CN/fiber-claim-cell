@@ -215,7 +215,7 @@ test("refuses: anyone who sees a seller's invoice learning the seller's receiver
   }
 });
 
-test("request_invoice on a chosen hash: only with the receiver's own token, and only an unused hash of its own", async () => {
+test("request_invoice on a chosen hash: only with the receiver's own token or a known payer key, and only an unused hash of its own", async () => {
   const PAYER_KEY = "operator-payer-key";
   const { lsp, node } = await lspWith({ payerKeyHashes: [sha256(PAYER_KEY)] });
   const token = "own-token";
@@ -225,16 +225,22 @@ test("request_invoice on a chosen hash: only with the receiver's own token, and 
   const got = await lsp.requestInvoice({ receiverId, amount: 100n * CKB, token, paymentHash: hash(0x62) });
   assert.equal(got.paymentHash, hash(0x62));
   assert.deepEqual(node.issued, [hash(0x62)]);
-  // A payer key, or nobody, may not choose.
-  assert.match(await refused(lsp.requestInvoice({ receiverId, amount: 100n * CKB, token: PAYER_KEY, paymentHash: hash(0x61) })), /only the receiver itself/);
+  // Nobody (an anonymous caller), or an unknown token, may not choose.
   assert.match(await refused(lsp.requestInvoice({ receiverId, amount: 100n * CKB, paymentHash: hash(0x61) })), /only the receiver itself/);
+  assert.match(await refused(lsp.requestInvoice({ receiverId, amount: 100n * CKB, token: "stranger", paymentHash: hash(0x61) })), /bad token/);
+  // A known payer key may (a bounty pinned on chain), but only an unused hash of this receiver.
+  assert.match(await refused(lsp.requestInvoice({ receiverId, amount: 100n * CKB, token: PAYER_KEY, paymentHash: hash(0x70) })), /not an unused hash of this receiver/);
+  assert.match(await refused(lsp.requestInvoice({ receiverId, amount: 100n * CKB, token: PAYER_KEY, paymentHash: hash(0x62) })), /not an unused hash of this receiver/);
+  const byPayer = await lsp.requestInvoice({ receiverId, amount: 100n * CKB, token: PAYER_KEY, paymentHash: hash(0x60) });
+  assert.equal(byPayer.paymentHash, hash(0x60));
+  assert.deepEqual(node.issued, [hash(0x62), hash(0x60)]);
   // Unknown, another receiver's, used, or malformed hashes are refused.
   assert.match(await refused(lsp.requestInvoice({ receiverId, amount: 100n * CKB, token, paymentHash: hash(0x99) })), /not an unused hash of this receiver/);
   assert.match(await refused(lsp.requestInvoice({ receiverId, amount: 100n * CKB, token, paymentHash: hash(0x70) })), /not an unused hash of this receiver/);
   assert.match(await refused(lsp.requestInvoice({ receiverId, amount: 100n * CKB, token, paymentHash: hash(0x62) })), /not an unused hash of this receiver/);
   assert.match(await refused(lsp.requestInvoice({ receiverId, amount: 100n * CKB, token, paymentHash: "0x62" as Hex })), /32 bytes/);
-  assert.deepEqual(node.issued, [hash(0x62)], "no other invoice was made");
-  assert.equal(lsp.listPayments(receiverId, token).free, 2, "no hash was burned");
+  assert.deepEqual(node.issued, [hash(0x62), hash(0x60)], "no other invoice was made");
+  assert.equal(lsp.listPayments(receiverId, token).free, 1, "no other hash was burned");
   assert.equal(lsp.listPayments(other.receiverId, "other").free, 1);
   // Over JSON-RPC: payment_hash with the receiver's bearer token.
   const server = createLspServer(lsp);

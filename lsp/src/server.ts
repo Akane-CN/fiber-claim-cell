@@ -6,8 +6,9 @@
  * `lsp_async_request_invoice` and `lsp_async_payment_owner` are public;
  * `lsp_async_request_invoice` takes an optional bearer token (the receiver's
  * own, or a payer key the LSP knows) that lifts it from the anonymous cap;
- * with the receiver's own token it may also name which of the receiver's
- * unused hashes to use (`payment_hash`). A UDT invoice for a receiver with no
+ * with either it may also name which of the receiver's unused hashes to use
+ * (`payment_hash`): a payer that pays only hashes the receiver committed to
+ * (a bounty pinned on chain) never depends on the LSP for which hash it is. A UDT invoice for a receiver with no
  * Fiber node (paid on chain, with CKB the LSP fronts) needs one of the two.
  *
  * The module bounds what one receiver can make it store, and this front end

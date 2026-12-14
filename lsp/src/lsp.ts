@@ -694,7 +694,13 @@ export class AsyncReceiveLsp {
    * cap per receiver and a daily budget, and their invoices expire sooner.
    *
    * `paymentHash`, when given, picks which of the receiver's unused hashes
-   * backs the invoice. Only the receiver itself (its own token) may choose.
+   * backs the invoice. The receiver itself (its own token) may choose, and so
+   * may a payer key the LSP knows: a payer that pays only invoices on hashes
+   * the receiver committed to elsewhere (a game's bounty, pinned in a
+   * transaction the player signed) asks for exactly that hash, so that it
+   * never pays an invoice on a hash whose preimage anyone but the receiver
+   * may know (this LSP included). Anonymous callers may not choose: they
+   * could otherwise burn a receiver's chosen hashes (a seller's sale).
    */
   async requestInvoice(params: { receiverId: string; amount: bigint; description?: string; udt?: ccc.ScriptLike; token?: string; paymentHash?: Hex }) {
     const c = this.config;
@@ -728,8 +734,8 @@ export class AsyncReceiveLsp {
       );
     }
     if (params.paymentHash !== undefined) {
-      if (!byReceiver) {
-        throw new LspError("only the receiver itself may choose the payment hash");
+      if (!byReceiver && !byPayer) {
+        throw new LspError("only the receiver itself or a known payer may choose the payment hash");
       }
       if (typeof params.paymentHash !== "string" || !/^0x[0-9a-f]{64}$/.test(params.paymentHash)) {
         throw new LspError("payment hash must be 32 bytes of lower-case hex");
