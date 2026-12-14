@@ -6,12 +6,18 @@
  * This is a prototype. It handles CKB payments, and xUDT payments for the UDTs
  * named in its config (`udts`), and keeps its state in one JSON file.
  *
- * Two rules keep the LSP from paying twice for one incoming payment:
+ * Three rules keep the LSP from paying twice for one incoming payment:
  *   - a payment is only ever worked on by one caller at a time (`busy`), so
  *     path A and path B cannot both start for the same hash;
  *   - the signed claim-cell transaction is written to disk before it is
  *     broadcast, so after a crash the same transaction is sent again instead
- *     of a second one being built.
+ *     of a second one being built;
+ *   - that transaction is never given up on what a node says about it (a
+ *     refusal, "unknown"), only once one of its inputs is shown spent by
+ *     another transaction, committed and buried (see `abandonConfirmations`).
+ *     Give the LSP a chain client without silent fallbacks (ccc's public
+ *     clients: `fallbacks: []`), so that one node's answers are not mixed
+ *     with another's.
  */
 import { ccc } from "@ckb-ccc/core";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -105,10 +111,33 @@ export type LspConfig = {
   /** The same limit for a single receiver. */
   maxExposurePerReceiver?: bigint;
   /**
+   * Most CKB, in shannons, claim cells for anonymous payments (invoices
+   * requested with no token) may hold at once. Default 10% of `maxExposure`.
+   * Anonymous payments cost an attacker nothing but routing (its TLCs come back
+   * in full when the cells are refunded), so they get a small share of their
+   * own and cannot fill the limits that other payments need.
+   */
+  maxAnonymousExposure?: bigint;
+  /** Most claim cells for anonymous payments alive at once. Default 10% of `maxCells` (at least 1). */
+  maxAnonymousCells?: number;
+  /**
+   * CKB, in shannons, of `maxExposure` kept for payments whose invoice was
+   * requested with a payer key (`payerKeyHashes`), such as a game operator's
+   * bounties: payments without a payer key (anonymous, or with a receiver's own
+   * token, which anyone can get by registering a receiver) may together hold
+   * at most `maxExposure` minus this. Default half of `maxExposure` when payer
+   * keys are configured, else 0.
+   */
+  payerKeyReservedExposure?: bigint;
+  /** The same for `maxCells`: cells kept for payer-key payments. Default half of `maxCells` when payer keys are configured, else 0. */
+  payerKeyReservedCells?: number;
+  /**
    * The same limit for payments that came in through one peer. A receiver id
    * costs nothing to make, so the per-receiver limit does not stop one party
    * registering many. Every payment has to come in through one of the LSP's
-   * own channels, though, and those cannot be multiplied at will.
+   * own channels, though, and those cannot be multiplied at will. Counted
+   * apart for payer-key payments and for all others, so that strangers routing
+   * through the peer a known payer uses do not fill the known payer's share.
    */
   maxExposurePerPeer?: bigint;
   /** Most claim cells alive at once, in total and for one receiver. */
@@ -232,6 +261,12 @@ type CellRecord = {
    * transaction seen spending one of its inputs, and when it was first seen.
    */
   conflict?: { txHash: Hex; firstSeenAtMs: number };
+  /**
+   * How far the search for the spender of each input ("txHash:index") has
+   * read the indexer: the block number to go on from, so that a busy lock is
+   * read a page per tick until the spend is found rather than cut off.
+   */
+  searchedTo?: Record<string, string>;
 };
 
 type PaymentRecord = {
@@ -262,6 +297,8 @@ type PaymentRecord = {
   note?: string;
   /** Requested without the receiver's or a known payer's key: held to the anonymous cap. */
   anonymous?: boolean;
+  /** Requested with a payer key (`payerKeyHashes`): uses the exposure kept for known payers. */
+  payerKey?: boolean;
   /** The node refused to issue the invoice: the hash is burned, no invoice exists. */
   issueFailed?: boolean;
   history: { atMs: number; state: PaymentState; note?: string }[];
@@ -298,8 +335,10 @@ const MAX_WAKE_ENDPOINT_CHARS = 256;
 const DAY_MS = 86_400_000;
 /** A spend of a pending claim cell's input must be seen this far apart before the cell is given up. */
 const CONFLICT_RECHECK_MS = 60_000;
-/** Indexer entries read when looking for the spender of a claim-cell input. */
+/** Indexer entries read per tick when looking for the spender of a claim-cell input; the search goes on from there next tick. */
 const MAX_SPENDER_SEARCH = 1000;
+/** Blocks read again below where an earlier search stopped, in case a reorg moved a spend there. */
+const SPENDER_SEARCH_REORG_MARGIN = 100n;
 const U128_MAX = (1n << 128n) - 1n;
 const U64_MAX = (1n << 64n) - 1n;
 const sha256Hex = (s: string) => `0x${createHash("sha256").update(s).digest("hex")}`;
@@ -657,9 +696,11 @@ export class AsyncReceiveLsp {
     }
     let anonymous = true;
     let byReceiver = false;
+    let byPayer = false;
     if (params.token !== undefined && params.token !== "") {
       byReceiver = this.isReceiverToken(receiver, params.token);
-      if (byReceiver || this.isPayerKey(params.token)) {
+      byPayer = !byReceiver && this.isPayerKey(params.token);
+      if (byReceiver || byPayer) {
         anonymous = false;
       } else {
         throw new LspError("bad token");
@@ -743,6 +784,7 @@ export class AsyncReceiveLsp {
       state: "OPEN",
       createdAtMs: Date.now(),
       ...(anonymous ? { anonymous: true } : {}),
+      ...(byPayer ? { payerKey: true } : {}),
       history: [{ atMs: Date.now(), state: "OPEN" }],
     };
     let invoice: string;
@@ -1196,15 +1238,19 @@ export class AsyncReceiveLsp {
     try {
       await this.broadcastClaimCell(payment.cell);
     } catch (err) {
-      // The node cannot resolve an input of this new transaction: the client's cache still holds a
-      // cell that was spent elsewhere (say by another wallet using the same key). The transaction was
-      // refused on its first send, so it is in no pool and can never confirm: drop it, forget the
-      // stale cell, and build again next tick. Any other error leaves it pending, to be sent again.
-      const stale = unresolvedOutPoint(err);
-      if (!stale) throw err;
-      await c.client.cache.markUnusable(stale);
-      delete payment.cell;
-      this.move(payment, "HELD", `claim cell ${txHash} refused: input ${stale.txHash}:${stale.index} is not live; building again`);
+      // Refused on this send, but that does not show the transaction is in no
+      // pool: the RPC may have taken it and lost its answer, or (ccc's
+      // fallbacks, a load balancer) the answer may come from another node, one
+      // that is behind and cannot resolve an input yet ("Unknown(OutPoint)").
+      // Dropping it here could put a second claim cell next to it, opened by
+      // the same preimage. It stays CELL_PENDING: stepCellPending sends it
+      // again, and gives it up only when one of its inputs is shown spent by
+      // another transaction, committed and buried (a stale cell in the
+      // wallet's view, say). Nothing is marked unusable on such an answer.
+      const named = unresolvedOutPoint(err);
+      this.log(
+        `${payment.paymentHash.slice(0, 10)}… claim cell transaction not taken on its first send${named ? ` (input ${named.txHash}:${named.index} not resolved)` : ""}: ${(err as Error).message}`,
+      );
     }
   }
 
@@ -1244,7 +1290,7 @@ export class AsyncReceiveLsp {
     // apart. Otherwise a second claim cell could end up next to it, and one
     // preimage would open both.
     const signed = ccc.Transaction.fromBytes(cell.signedTx);
-    const spent = await this.spentElsewhere(signed, cell.txHash);
+    const spent = await this.spentElsewhere(signed, cell.txHash, cell);
     if (spent === "self") {
       delete cell.conflict;
       this.move(payment, "CELL_LIVE", "claim cell transaction found committed by the indexer");
@@ -1265,6 +1311,7 @@ export class AsyncReceiveLsp {
       if (now - cell.conflict.firstSeenAtMs < CONFLICT_RECHECK_MS) {
         return;
       }
+      await this.forgetAbandoned(signed, spent.outPoint);
       payment.cell = undefined;
       this.move(payment, "HELD", `claim cell transaction can no longer confirm: an input was spent in ${spent.txHash}`);
       return;
@@ -1288,25 +1335,72 @@ export class AsyncReceiveLsp {
   }
 
   /**
+   * A claim-cell transaction given up on (one of its inputs is spent by
+   * another transaction, committed and buried) will never confirm. ccc's cache
+   * may still offer what it knows of it to the wallet: the spent input (a
+   * stale cell, say one another wallet with the same key spent), and, if the
+   * transaction was ever taken, its outputs (which will never exist) while its
+   * other inputs are held back as spent. The spent input and the outputs are
+   * marked unusable; its other inputs that the node shows live are offered again.
+   */
+  private async forgetAbandoned(tx: ccc.Transaction, spentInput: ccc.OutPoint) {
+    const cache = (this.config.client as { cache?: Partial<ccc.ClientCache> }).cache;
+    if (!cache) {
+      return;
+    }
+    const txHash = tx.hash();
+    const quiet = async (f: () => Promise<unknown> | undefined) => {
+      try {
+        await f();
+      } catch (err) {
+        this.log(`cache update failed: ${(err as Error).message}`);
+      }
+    };
+    await quiet(() => cache.markUnusable?.(spentInput, ...tx.outputs.map((_, index) => ({ txHash, index }))));
+    for (const input of tx.inputs) {
+      const op = input.previousOutput;
+      if (op.txHash === spentInput.txHash && op.index === spentInput.index) {
+        continue;
+      }
+      const live = await this.config.client.getCellLive(op, true, false).catch(() => undefined);
+      if (live) {
+        await quiet(() => cache.markUsable?.(live));
+      }
+    }
+  }
+
+  /**
    * Whether an input of `tx` has been spent by a committed transaction, read
    * from the indexer (only committed transactions are indexed): "self" if that
-   * transaction is `tx` itself, the other transaction and its confirmations if
-   * not, undefined if no such spend is found. Never inferred from a cell being
-   * absent.
+   * transaction is `tx` itself, the other transaction, the input and its
+   * confirmations if not, undefined if no such spend is found. Never inferred
+   * from a cell being absent.
+   *
+   * Each input's lock is read in block order from the block that made the
+   * input (a cell is spent once, after it is made, so the first spend found is
+   * the one), at most MAX_SPENDER_SEARCH entries per input per call. Where a
+   * search stops is kept on the cell record, and the next call goes on from
+   * there: a busy lock is read a page at a time, never cut off.
    */
   private async spentElsewhere(
     tx: ccc.Transaction,
     txHash: Hex,
-  ): Promise<"self" | { txHash: Hex; confirmations: bigint } | undefined> {
+    cell?: CellRecord,
+  ): Promise<"self" | { txHash: Hex; outPoint: ccc.OutPoint; confirmations: bigint } | undefined> {
     const c = this.config;
     for (const input of tx.inputs) {
       const outPoint = input.previousOutput;
+      const inputKey = `${outPoint.txHash}:${Number(outPoint.index)}`;
       const prev = await c.client.getCell(outPoint).catch(() => undefined);
       const lock = prev?.cellOutput.lock ?? this.refundLock;
       // The spend comes after the cell was made: search from that block on when it is known.
       const made = await c.client.getTransaction(outPoint.txHash).catch(() => undefined);
-      const from = made?.status === "committed" && made.blockNumber !== undefined ? made.blockNumber : undefined;
+      const madeAt = made?.status === "committed" && made.blockNumber !== undefined ? made.blockNumber : undefined;
+      const resumeAt = cell?.searchedTo?.[inputKey] !== undefined ? BigInt(cell.searchedTo[inputKey]) - SPENDER_SEARCH_REORG_MARGIN : undefined;
+      const from =
+        resumeAt !== undefined && (madeAt === undefined || resumeAt > madeAt) ? (resumeAt > 0n ? resumeAt : 0n) : madeAt;
       let seen = 0;
+      let lastBlock: bigint | undefined;
       for await (const entry of c.client.findTransactions(
         {
           script: lock,
@@ -1314,11 +1408,16 @@ export class AsyncReceiveLsp {
           scriptSearchMode: "exact",
           ...(from !== undefined ? { filter: { blockRange: [from, U64_MAX] as [bigint, bigint] } } : {}),
         },
-        "desc",
+        "asc",
       )) {
-        if (++seen > MAX_SPENDER_SEARCH) {
+        const block = "blockNumber" in entry ? BigInt(entry.blockNumber) : undefined;
+        // Stop for this tick once past the first block read (so that each call gets further), and go on from here next time.
+        if (++seen > MAX_SPENDER_SEARCH && (block === undefined || from === undefined || block > from)) {
+          this.searchedTo(cell, inputKey, block);
+          lastBlock = undefined;
           break;
         }
+        lastBlock = block ?? lastBlock;
         if (!("isInput" in entry) || !entry.isInput) {
           continue;
         }
@@ -1336,10 +1435,20 @@ export class AsyncReceiveLsp {
           return "self";
         }
         const tip = (await c.client.getTipHeader()).number;
-        return { txHash: entry.txHash, confirmations: tip - spending.blockNumber + 1n };
+        return { txHash: entry.txHash, outPoint, confirmations: tip - spending.blockNumber + 1n };
       }
+      // Read to the end: next time, go on from the last block read.
+      this.searchedTo(cell, inputKey, lastBlock);
     }
     return undefined;
+  }
+
+  private searchedTo(cell: CellRecord | undefined, inputKey: string, block: bigint | undefined) {
+    if (!cell || block === undefined || cell.searchedTo?.[inputKey] === block.toString()) {
+      return;
+    }
+    (cell.searchedTo ??= {})[inputKey] = block.toString();
+    this.persist();
   }
 
   private exposed(filter: (p: PaymentRecord) => boolean = () => true): PaymentRecord[] {
@@ -1356,42 +1465,95 @@ export class AsyncReceiveLsp {
     );
   }
 
-  /** CKB committed to claim cells for payments that came in through one peer. */
-  exposureThroughPeer(peer: string): bigint {
-    return this.exposed((p) => p.upstreamPeer === peer).reduce(
+  /** CKB committed to claim cells for payments that came in through one peer (all payments, or those matching `filter`). */
+  exposureThroughPeer(peer: string, filter: (p: PaymentRecord) => boolean = () => true): bigint {
+    return this.exposed((p) => p.upstreamPeer === peer && filter(p)).reduce(
       (sum, p) => sum + BigInt(p.cell!.capacity),
       0n,
     );
   }
 
+  /** CKB committed to claim cells for anonymous payments. */
+  anonymousExposure(): bigint {
+    return this.exposed((p) => !!p.anonymous).reduce((sum, p) => sum + BigInt(p.cell!.capacity), 0n);
+  }
+
+  /**
+   * The limits on claim cells, by who asked for the invoice:
+   *   - every payment: `maxExposure`, `maxCells`;
+   *   - payments without a payer key (anonymous, or with the receiver's own
+   *     token, which anyone gets by registering a receiver): `maxExposure` less
+   *     `payerKeyReservedExposure` (and the same for cells), so that strangers
+   *     cannot take what a known payer (a game's bounties) needs;
+   *   - anonymous payments, besides: `maxAnonymousExposure` and `maxAnonymousCells`;
+   *   - one receiver: `maxExposurePerReceiver`, `maxCellsPerReceiver`;
+   *   - one peer: `maxExposurePerPeer`, counted apart for payer-key payments and for the rest.
+   */
+  private budgets(payment: PaymentRecord) {
+    const c = this.config;
+    const tenth = (x: bigint | number | undefined) =>
+      x === undefined ? undefined : typeof x === "bigint" ? x / 10n : Math.max(1, Math.floor(x / 10));
+    const keyed = (c.payerKeyHashes ?? []).length > 0;
+    const reserved = c.payerKeyReservedExposure ?? (keyed && c.maxExposure !== undefined ? c.maxExposure / 2n : 0n);
+    const reservedCells = c.payerKeyReservedCells ?? (keyed && c.maxCells !== undefined ? Math.floor(c.maxCells / 2) : 0);
+    const isKeyed = (p: PaymentRecord) => !!p.payerKey;
+    const budgets: { full: string; many: string; filter: (p: PaymentRecord) => boolean; exposure?: bigint; cells?: number }[] = [
+      {
+        full: "claim cells are at the LSP's total limit",
+        many: "the LSP has as many claim cells open as it allows",
+        filter: () => true,
+        exposure: c.maxExposure,
+        cells: c.maxCells,
+      },
+    ];
+    if (!payment.payerKey) {
+      budgets.push({
+        full: "claim cells are at the limit for payments without a payer key",
+        many: "as many claim cells are open for payments without a payer key as allowed",
+        filter: (p) => !isKeyed(p),
+        exposure: c.maxExposure === undefined ? undefined : c.maxExposure - reserved,
+        cells: c.maxCells === undefined ? undefined : c.maxCells - reservedCells,
+      });
+    }
+    if (payment.anonymous) {
+      budgets.push({
+        full: "claim cells are at the limit for anonymous payments",
+        many: "as many claim cells are open for anonymous payments as allowed",
+        filter: (p) => !!p.anonymous,
+        exposure: c.maxAnonymousExposure ?? tenth(c.maxExposure) as bigint | undefined,
+        cells: c.maxAnonymousCells ?? tenth(c.maxCells) as number | undefined,
+      });
+    }
+    budgets.push({
+      full: "claim cells are at this receiver's limit",
+      many: "this receiver has as many claim cells open as allowed",
+      filter: (p) => p.receiverId === payment.receiverId,
+      exposure: c.maxExposurePerReceiver,
+      cells: c.maxCellsPerReceiver,
+    });
+    // A payment whose peer is unknown counts against one shared allowance.
+    const peer = payment.upstreamPeer ?? "";
+    budgets.push({
+      full: "claim cells are at the limit for the peer this payment came through",
+      many: "",
+      filter: (p) => (p.upstreamPeer ?? "") === peer && isKeyed(p) === isKeyed(payment),
+      exposure: c.maxExposurePerPeer,
+    });
+    return budgets;
+  }
+
   /** Why a new claim cell of `capacity` for `payment` must wait, if it must. */
   private overExposure(payment: PaymentRecord, capacity: bigint): string | undefined {
-    const c = this.config;
-    const receiverId = payment.receiverId;
-    if (c.maxExposure !== undefined && this.exposure() + capacity > c.maxExposure) {
-      return "waiting: claim cells are at the LSP's total limit";
-    }
-    if (
-      c.maxExposurePerReceiver !== undefined &&
-      this.exposure(receiverId) + capacity > c.maxExposurePerReceiver
-    ) {
-      return "waiting: claim cells are at this receiver's limit";
-    }
-    if (c.maxExposurePerPeer !== undefined) {
-      // A payment whose peer is unknown counts against one shared allowance.
-      const peer = payment.upstreamPeer ?? "";
-      if (this.exposureThroughPeer(peer) + capacity > c.maxExposurePerPeer) {
-        return "waiting: claim cells are at the limit for the peer this payment came through";
+    const budgets = this.budgets(payment);
+    for (const b of budgets) {
+      if (b.exposure !== undefined && this.exposed(b.filter).reduce((sum, p) => sum + BigInt(p.cell!.capacity), 0n) + capacity > b.exposure) {
+        return `waiting: ${b.full}`;
       }
     }
-    if (c.maxCells !== undefined && this.exposed().length >= c.maxCells) {
-      return "waiting: the LSP has as many claim cells open as it allows";
-    }
-    if (
-      c.maxCellsPerReceiver !== undefined &&
-      this.exposed((p) => p.receiverId === receiverId).length >= c.maxCellsPerReceiver
-    ) {
-      return "waiting: this receiver has as many claim cells open as allowed";
+    for (const b of budgets) {
+      if (b.cells !== undefined && this.exposed(b.filter).length >= b.cells) {
+        return `waiting: ${b.many}`;
+      }
     }
     return undefined;
   }

@@ -310,7 +310,10 @@ export async function startTestEnv(
   }
   mkdirSync(WORK_DIR, { recursive: true });
   const forwarder = await startCkbRpcForwarder();
-  const client = new ccc.ClientPublicTestnet({ url: CKB_RPC_UPSTREAM });
+  // No fallbacks: ccc would send a request that failed on one node (a timeout after the node took
+  // a transaction, say) to another, and that node's answer (one behind: "Unknown(OutPoint)") would
+  // be taken for the first's. The LSP's claim-cell logic needs one chain view.
+  const client = new ccc.ClientPublicTestnet({ url: CKB_RPC_UPSTREAM, fallbacks: [] });
   const funder = new ccc.SignerCkbPrivateKey(client, funderKey);
   log(`funder balance: ${ccc.fixedPointToString(await funder.getBalance())} CKB`);
 

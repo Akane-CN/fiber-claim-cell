@@ -353,11 +353,13 @@ test("refuses: a stranger getting a victim's receiver pruned early, or registeri
   assert.throws(() => lsp.register({ lock: lock("66"), hashAlgorithm: "ckb_hash", hashes: [hash(0xb1)] }), /already registered/);
 });
 
-test("refuses: a stale cell in the LSP's wallet view (spent elsewhere, still 'live' to its client) keeping a payment rebuilding the same refused claim cell forever; control: the next build leaves it out and goes through", async () => {
+test("refuses: a stale cell in the LSP's wallet view (spent elsewhere, still 'live' to its client) keeping a payment rebuilding the same refused claim cell forever; control: once the spend is buried the transaction is given up, the stale cell forgotten, and the next build leaves it out and goes through", async () => {
   const c = chain();
-  // S was spent by another wallet using the LSP's key; this client's view (its cache) still calls it live.
+  // S was spent by another wallet using the LSP's key (committed); this client's view (its cache) still calls it live.
   const s = c.give(1000n * CKB);
   c.give(1000n * CKB);
+  c.give(1000n * CKB);
+  const elsewhere = c.spendElsewhere(s.outPoint);
   const opHex = (op: ccc.OutPoint) => ccc.hexFrom(ccc.bytesConcat(op.txHash, ccc.numLeToBytes(op.index, 4)));
   const marked = new Set<string>();
   const client = c.client as unknown as Record<string, unknown>;
@@ -365,15 +367,16 @@ test("refuses: a stale cell in the LSP's wallet view (spent elsewhere, still 'li
   client.sendTransaction = async (tx: ccc.TransactionLike) => {
     const t = ccc.Transaction.from(tx);
     if (t.inputs.some((i) => key(i.previousOutput) === key(s.outPoint))) {
-      throw new Error(`Client request error TransactionFailedToResolve: Resolve failed Unknown(OutPoint(${opHex(s.outPoint)}))`);
+      throw new Error(`Client request error TransactionFailedToResolve: Resolve failed Dead(OutPoint(${opHex(s.outPoint)}))`);
     }
     return send(tx);
   };
-  client.cache = { markUnusable: async (op: ccc.OutPointLike) => void marked.add(key(ccc.OutPoint.from(op))) };
-  // As ccc's cache does: a cell marked unusable is no longer offered to the wallet.
-  const signer = c.signer as unknown as { findCells: (f: object) => AsyncGenerator<ccc.Cell> };
+  client.cache = { markUnusable: async (...ops: ccc.OutPointLike[]) => void ops.forEach((op) => marked.add(key(ccc.OutPoint.from(op)))), markUsable: async () => {} };
+  // As ccc's cache does: the stale cell is offered (first) until it is marked unusable.
+  const signer = c.signer as unknown as { findCells: (f: { script?: ccc.ScriptLike }) => AsyncGenerator<ccc.Cell> };
   const find = signer.findCells.bind(c.signer);
-  signer.findCells = async function* (f: object) {
+  signer.findCells = async function* (f: { script?: ccc.ScriptLike }) {
+    if (!f.script && !marked.has(key(s.outPoint))) yield s;
     for await (const cell of find(f)) if (!marked.has(key(cell.outPoint))) yield cell;
   };
 
@@ -384,8 +387,20 @@ test("refuses: a stale cell in the LSP's wallet view (spent elsewhere, still 'li
   await lsp.tick(); // OPEN → HELD
   await lsp.tick(); // HELD → a claim cell spending S, refused on its first send
   const p = lsp.getPayment(paymentHash);
-  assert.equal(p.state, "HELD", "the refused transaction is dropped, not kept pending");
-  assert.equal(p.cell, undefined);
+  assert.equal(p.state, "CELL_PENDING", "a refusal alone drops nothing: the transaction may be in a pool");
+  const t1 = p.cell!.txHash;
+  assert.ok(ccc.Transaction.fromBytes(p.cell!.signedTx!).inputs.some((i) => key(i.previousOutput) === key(s.outPoint)));
+  assert.equal(marked.size, 0, "nothing is marked unusable on a refusal");
+  // The spend of S is not buried yet: kept, and sent again.
+  await lsp.tick();
+  assert.equal(p.cell?.txHash, t1);
+  // Buried, and seen so twice a minute apart: given up, and S is forgotten.
+  c.state.tip += 10n;
+  await lsp.tick();
+  assert.equal(p.cell?.txHash, t1, "one look is not enough");
+  await later(61_000, () => lsp.tick());
+  assert.equal(p.state, "HELD");
+  assert.match(p.note ?? "", new RegExp(elsewhere));
   assert.ok(marked.has(key(s.outPoint)), "the stale cell is forgotten");
   // Control: the next build leaves S out and is accepted.
   await lsp.tick();
