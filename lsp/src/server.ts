@@ -115,6 +115,9 @@ export function createLspServer(lsp: AsyncReceiveLsp, options: LspServerOptions 
     "access-control-allow-origin": "*",
     "access-control-allow-headers": "content-type, authorization",
     "access-control-allow-methods": "POST, OPTIONS",
+    // Every call carries a bearer token, so a browser asks first (a preflight) unless it may reuse the answer:
+    // without this, a receive page that polls sends twice the requests. Browsers cap it (Chromium: 2 hours).
+    "access-control-max-age": "86400",
   };
 
   return createServer(async (request, response) => {
