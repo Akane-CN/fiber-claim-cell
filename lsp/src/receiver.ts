@@ -21,6 +21,7 @@ import {
   hashPreimage,
   lockHash20,
   minimalCapacity,
+  transactionFromNode,
 } from "./claim.js";
 import type { HashAlgorithm } from "./fiber.js";
 
@@ -202,7 +203,8 @@ export async function verifyClaimCell(params: {
     throw new ClaimCellRejected("claim cell leaves nothing to pay the claim's fee with");
   }
 
-  const creation = await client.getTransaction(outPoint.txHash);
+  // The node's own answer: ccc's cache would still call a reorged-out creation committed.
+  const creation = await transactionFromNode(client, outPoint.txHash);
   const tip = await client.getTipHeader();
   if (!creation || creation.blockNumber === undefined || creation.blockNumber === null) {
     throw new ClaimCellRejected("claim cell transaction is not in a block");

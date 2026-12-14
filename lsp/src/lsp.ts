@@ -30,11 +30,13 @@ import {
   claimLock,
   type ClaimArgs,
   type Deployment,
+  decodeClaimArgs,
   encodeClaimArgs,
   hashPreimage,
   lockHash20,
   minimalCapacity,
   spendOfClaimCell,
+  transactionFromNode,
 } from "./claim.js";
 import { type FiberRpc, type HashAlgorithm, type Hex, scriptJson } from "./fiber.js";
 
@@ -131,6 +133,15 @@ export type LspConfig = {
   payerKeyReservedExposure?: bigint;
   /** The same for `maxCells`: cells kept for payer-key payments. Default half of `maxCells` when payer keys are configured, else 0. */
   payerKeyReservedCells?: number;
+  /**
+   * Most claim cells for payer-key payments alive at once for one receiver lock
+   * (the lock the cells pay, whatever receiver ids were registered under it).
+   * Default 5. A known payer pays whoever earned it: one party with a few
+   * locks of its own (a bounty farmer leaving its path-B cells unclaimed for
+   * their whole window) could otherwise fill the payer-key share, and other
+   * people's payments from the same payer would wait and be returned.
+   */
+  maxPayerKeyCellsPerLock?: number;
   /**
    * The same limit for payments that came in through one peer. A receiver id
    * costs nothing to make, so the per-receiver limit does not stop one party
@@ -339,6 +350,7 @@ const CONFLICT_RECHECK_MS = 60_000;
 const MAX_SPENDER_SEARCH = 1000;
 /** Blocks read again below where an earlier search stopped, in case a reorg moved a spend there. */
 const SPENDER_SEARCH_REORG_MARGIN = 100n;
+const DEFAULT_MAX_PAYER_KEY_CELLS_PER_LOCK = 5;
 const U128_MAX = (1n << 128n) - 1n;
 const U64_MAX = (1n << 64n) - 1n;
 const sha256Hex = (s: string) => `0x${createHash("sha256").update(s).digest("hex")}`;
@@ -1268,7 +1280,9 @@ export class AsyncReceiveLsp {
   private async stepCellPending(payment: PaymentRecord) {
     const c = this.config;
     const cell = payment.cell!;
-    const tx = await c.client.getTransaction(cell.txHash);
+    // The node's own answer: ccc's cache would answer "pending" (or "sent") for good once the
+    // node has dropped the transaction, and it would never be sent again nor given up.
+    const tx = await transactionFromNode(c.client, cell.txHash);
     if (tx?.status === "committed") {
       delete cell.conflict;
       this.move(payment, "CELL_LIVE");
@@ -1394,12 +1408,16 @@ export class AsyncReceiveLsp {
       const prev = await c.client.getCell(outPoint).catch(() => undefined);
       const lock = prev?.cellOutput.lock ?? this.refundLock;
       // The spend comes after the cell was made: search from that block on when it is known.
-      const made = await c.client.getTransaction(outPoint.txHash).catch(() => undefined);
+      const made = await transactionFromNode(c.client, outPoint.txHash).catch(() => undefined);
       const madeAt = made?.status === "committed" && made.blockNumber !== undefined ? made.blockNumber : undefined;
-      const resumeAt = cell?.searchedTo?.[inputKey] !== undefined ? BigInt(cell.searchedTo[inputKey]) - SPENDER_SEARCH_REORG_MARGIN : undefined;
+      const stored = cell?.searchedTo?.[inputKey] !== undefined ? BigInt(cell.searchedTo[inputKey]) : undefined;
+      const resumeAt = stored !== undefined ? stored - SPENDER_SEARCH_REORG_MARGIN : undefined;
       const from =
         resumeAt !== undefined && (madeAt === undefined || resumeAt > madeAt) ? (resumeAt > 0n ? resumeAt : 0n) : madeAt;
-      let seen = 0;
+      // Entries up to where an earlier search stopped are read again (the reorg margin) but do not
+      // count toward this call's page: each call reads up to MAX_SPENDER_SEARCH entries past it, so
+      // a stretch of more than a page within the margin cannot hold the search in place.
+      let counted = 0;
       let lastBlock: bigint | undefined;
       for await (const entry of c.client.findTransactions(
         {
@@ -1411,8 +1429,9 @@ export class AsyncReceiveLsp {
         "asc",
       )) {
         const block = "blockNumber" in entry ? BigInt(entry.blockNumber) : undefined;
+        const fresh = stored === undefined || block === undefined || block > stored;
         // Stop for this tick once past the first block read (so that each call gets further), and go on from here next time.
-        if (++seen > MAX_SPENDER_SEARCH && (block === undefined || from === undefined || block > from)) {
+        if (fresh && ++counted > MAX_SPENDER_SEARCH && (block === undefined || from === undefined || block > from)) {
           this.searchedTo(cell, inputKey, block);
           lastBlock = undefined;
           break;
@@ -1421,7 +1440,7 @@ export class AsyncReceiveLsp {
         if (!("isInput" in entry) || !entry.isInput) {
           continue;
         }
-        const spending = await c.client.getTransaction(entry.txHash);
+        const spending = await transactionFromNode(c.client, entry.txHash);
         if (spending?.status !== "committed" || spending.blockNumber === undefined) {
           continue;
         }
@@ -1443,8 +1462,10 @@ export class AsyncReceiveLsp {
     return undefined;
   }
 
+  /** Records how far the spender search for an input has read; never moves it back. */
   private searchedTo(cell: CellRecord | undefined, inputKey: string, block: bigint | undefined) {
-    if (!cell || block === undefined || cell.searchedTo?.[inputKey] === block.toString()) {
+    const prev = cell?.searchedTo?.[inputKey];
+    if (!cell || block === undefined || (prev !== undefined && BigInt(prev) >= block)) {
       return;
     }
     (cell.searchedTo ??= {})[inputKey] = block.toString();
@@ -1486,6 +1507,7 @@ export class AsyncReceiveLsp {
    *     `payerKeyReservedExposure` (and the same for cells), so that strangers
    *     cannot take what a known payer (a game's bounties) needs;
    *   - anonymous payments, besides: `maxAnonymousExposure` and `maxAnonymousCells`;
+   *   - payer-key payments to one receiver lock: `maxPayerKeyCellsPerLock`;
    *   - one receiver: `maxExposurePerReceiver`, `maxCellsPerReceiver`;
    *   - one peer: `maxExposurePerPeer`, counted apart for payer-key payments and for the rest.
    */
@@ -1522,6 +1544,23 @@ export class AsyncReceiveLsp {
         filter: (p) => !!p.anonymous,
         exposure: c.maxAnonymousExposure ?? tenth(c.maxExposure) as bigint | undefined,
         cells: c.maxAnonymousCells ?? tenth(c.maxCells) as number | undefined,
+      });
+    }
+    if (payment.payerKey) {
+      const receiver = this.state.receivers[payment.receiverId];
+      const mine = receiver ? lockHash20(receiver.lock) : undefined;
+      const lockOf = (p: PaymentRecord) => {
+        try {
+          return decodeClaimArgs(p.cell!.args).receiverLockHash;
+        } catch {
+          return undefined;
+        }
+      };
+      budgets.push({
+        full: "",
+        many: "this receiver's lock has as many claim cells open for payer-key payments as allowed",
+        filter: (p) => isKeyed(p) && mine !== undefined && lockOf(p) === mine,
+        cells: c.maxPayerKeyCellsPerLock ?? DEFAULT_MAX_PAYER_KEY_CELLS_PER_LOCK,
       });
     }
     budgets.push({
@@ -1618,7 +1657,7 @@ export class AsyncReceiveLsp {
       if (!("isInput" in entry) || !entry.isInput) {
         continue;
       }
-      const spending = await c.client.getTransaction(entry.txHash);
+      const spending = await transactionFromNode(c.client, entry.txHash);
       if (!spending || spending.status !== "committed") {
         continue;
       }
@@ -1646,7 +1685,8 @@ export class AsyncReceiveLsp {
     if (!live) {
       return this.resolveSpentCell(payment);
     }
-    const tx = await c.client.getTransaction(payment.refundTxHash!);
+    // The node's own answer: ccc's cache says "sent" for the refund for good once it has left the pool.
+    const tx = await transactionFromNode(c.client, payment.refundTxHash!);
     if (!tx || tx.status === "rejected" || tx.status === "unknown") {
       this.move(payment, "CELL_LIVE", "refund not in the pool, rechecking the cell");
     }

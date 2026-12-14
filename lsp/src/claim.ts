@@ -19,6 +19,29 @@ const ARGS_LEN = 89;
 export type Deployment = { txHash: ccc.Hex; index: number; codeHash: ccc.Hex };
 
 /**
+ * A transaction as the node itself reports it, never as ccc's cache remembers it.
+ *
+ * ccc's `Client.getTransaction` answers from its cache whenever the node returns
+ * `transaction: null` (a transaction it does not hold: dropped from its pool,
+ * reorged out, never seen, rejected): `sendTransaction` records a transaction as
+ * "sent", and every earlier answer is kept ("pending", "committed"). Through
+ * ccc, then, a transaction once seen never reads as unknown again. Wherever a
+ * decision rests on the node not knowing a transaction (resend it, give it up,
+ * take a reorg), it is read here instead: `getTransactionNoCache` (every ccc
+ * client has it) when the client offers it, and a "sent" status, which only
+ * the cache gives, is taken as unknown. Undefined when the node does not know it.
+ */
+export async function transactionFromNode(
+  client: ccc.Client,
+  txHash: ccc.HexLike,
+): Promise<ccc.ClientTransactionResponse | undefined> {
+  const noCache = (client as { getTransactionNoCache?: (h: ccc.HexLike) => Promise<ccc.ClientTransactionResponse | undefined> })
+    .getTransactionNoCache;
+  const res = typeof noCache === "function" ? await noCache.call(client, txHash) : await client.getTransaction(txHash);
+  return !res || res.status === "sent" ? undefined : res;
+}
+
+/**
  * Where the lock script lives on each public network. A receiver uses these
  * rather than whatever an LSP names: a look-alike script could hand the cell
  * to someone else once the preimage is public.
